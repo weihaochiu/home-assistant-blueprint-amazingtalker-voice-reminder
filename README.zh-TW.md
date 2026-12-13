@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-**目前 Blueprint 版本：v0.5.0**
+**目前 Blueprint 版本：v0.5.1**
 
 **最低 Home Assistant：2026.1.0**
 
@@ -293,7 +293,7 @@ https://github.com/weihaochiu/home-assistant-blueprint-amazingtalker-voice-remin
 
 本版已移除舊的 `update_time`、`update_weekday`、`update_month_day` inputs 與 scalar 排程 runtime。依 Home Assistant 2026.1.0 官方 source，[Blueprint instance schema](https://github.com/home-assistant/core/blob/2026.1.0/homeassistant/components/blueprint/schemas.py) 允許 automation 中存在額外的已儲存 input key，而 [`BlueprintInputs`](https://github.com/home-assistant/core/blob/2026.1.0/homeassistant/components/blueprint/models.py) 只檢查新版 Blueprint 是否缺少必要 input；因此這三個 stale keys 會被忽略，不會單獨造成 automation 或 Blueprint 載入失敗。
 
-舊 automation 內的 `update_frequency: daily`、`weekly` 或 `monthly` scalar 無法確認新版星期／日期選擇，所以本版會 fail-safe 停止**定期強制更新**，不會偷偷改成星期一、每天 07:00 或其他預設。若定期強制更新仍啟用且 scalar 尚未遷移，v0.5.0 會在本地時間 `00:00` 寫入 `system_log` migration warning，正常情況每天最多一次。早晨摘要、課前重新同步、提醒、verification 與 TTS 仍是獨立流程。
+舊 automation 內的 `update_frequency: daily`、`weekly` 或 `monthly` scalar 無法確認新版星期／日期選擇，所以本版會 fail-safe 停止**定期強制更新**，不會偷偷改成星期一、每天 07:00 或其他預設。若定期強制更新仍啟用且 scalar 尚未遷移，v0.5.1 會在本地時間 `00:00` 寫入 `system_log` migration warning，正常情況每天最多一次。早晨摘要、課前重新同步、提醒、verification 與 TTS 仍是獨立流程。
 
 更新 Blueprint 後請：
 
@@ -341,7 +341,7 @@ https://github.com/weihaochiu/home-assistant-blueprint-amazingtalker-voice-remin
 
 選 1 個時固定使用；選 2 個以上時，每次最後確認成功且真正需要播報時純 random 一次，允許連續抽到同一句。同一 playback 合併的所有 reminder offset 使用同一 style；`{names}` 與 `{minutes}` 仍由系統動態代入。
 
-`names` 來自 `spoken_name`，用來區分 AmazingTalker Calendar／帳號。v0.5.0 不從 event summary 解析老師名稱；summary 仍保留於取消／改期確認所需的 fallback event identity。
+`names` 來自 `spoken_name`，用來區分 AmazingTalker Calendar／帳號。v0.5.1 不從 event summary 解析老師名稱；summary 仍保留於取消／改期確認所需的 fallback event identity。
 
 Home Assistant 無法從任意長度 input 動態產生 calendar triggers，因此使用每分鐘 heartbeat。每次開始保存 `check_time` 與固定比較分鐘；舊 parallel 執行不會延遲後改用新的 `now()`。
 
@@ -361,9 +361,9 @@ Remote Calendar 內部保有 UID，但官方 `calendar.get_events` 目前不回�
 
 ## 多播放器、音量與媒體恢復
 
-每台可用播放器分別 snapshot。設定音量、播放、恢復皆有獨立錯誤處理；單台 unknown/unavailable/action 失敗不阻止其他台。不同品牌不保證同步。
+每台可用播放器分別接收播報。單台播放器狀態不明、無法使用或操作失敗時，其他播放器仍可繼續。不同品牌不保證同步。
 
-音量恢復會依訊息長度等待最低播放時間，再給 buffering 最多 10 秒穩定時間，最後逐台恢復。播放器沒有通用可靠的「此 TTS 已結束」訊號，故為 best effort；沒有 `volume_level` 時安全跳過。
+開啟音量恢復時，若某台播放器回報的 `volume_level` 與播報音量完全相同，該台仍會播放，但這次不設定也不還原音量，避免把前一次播報的暫時音量寫回去。其他播放器會先等待預估的語音時間，再等候緩衝結束，最多多等 10 秒，最後逐台還原有回報的原音量。
 
 `attempt_media_resume` 與 `restore_original_volume` 彼此獨立，四種組合都支援。
 
@@ -428,14 +428,14 @@ Linux/macOS 用 `.venv/bin/python`。實機步驟見 [docs/MANUAL_TEST_CHECKLIST
 
 重新匯入後開啟 automation 編輯頁，確認同時看得到：
 
-- Blueprint 標題：`AmazingTalker 多學員課程語音提醒 · v0.5.0`
-- 第一個 section description：`目前 Blueprint：v0.5.0`
+- Blueprint 標題：`AmazingTalker 多學員課程語音提醒 · v0.5.1`
+- 第一個 section description：`目前 Blueprint：v0.5.1`
 
 若仍顯示舊版，請到「設定（Settings）→ 自動化與場景（Automations & scenes）→ Blueprint」，開啟 AmazingTalker Blueprint 的三點選單，選擇「重新匯入 Blueprint（Re-import blueprint）」，再重新開啟 automation。這是 Home Assistant 官方文件列出的社群 Blueprint 更新方式。
 
 ## 已知限制
 
-- **播報重疊可能中斷語音，或讓播放器停在播報音量。** 平行執行時沒有播放器互斥機制。若早晨摘要和課前提醒在同一台播放器上重疊，後一次執行可能把前一次的暫時音量當成原音量，最後又調回該值。請將早晨摘要與提醒時間錯開，預留播報和音量恢復的時間。
+- **播報重疊時仍可能中斷語音或在播報途中改變音量。** 平行執行時沒有播放器互斥機制。前一次播報可能在後一次仍播放時還原音量，播放器延遲回報或四捨五入也會影響音量比對。請將早晨摘要與提醒時間錯開，預留播報和音量恢復的時間。
 - 早上快取存在、之後取消的課程，可在成功課前刷新/最後確認後停止提醒。
 - 完全新增加且舊快取不存在的課程，仍依靠內建輪詢或定期強制更新發現。
 - 官方 `calendar.get_events` 目前不公開 Remote Calendar UID，所以現行確認使用 calendar/start/end/summary；只有未來欄位可用時才會啟用 UID 比對。
@@ -452,4 +452,4 @@ Linux/macOS 用 `.venv/bin/python`。實機步驟見 [docs/MANUAL_TEST_CHECKLIST
 
 ## 版本與 License
 
-目前 Blueprint 版本：`v0.5.0`，見 [CHANGELOG.md](CHANGELOG.md)。[MIT](LICENSE) © 2026 weihaochiu。
+目前 Blueprint 版本：`v0.5.1`，見 [CHANGELOG.md](CHANGELOG.md)。[MIT](LICENSE) © 2026 weihaochiu。

@@ -1,6 +1,6 @@
 # AmazingTalker Voice Reminder 診斷紀錄
 
-本文件適用於 Blueprint v0.5.0。診斷系統的目標是讓一次 automation execution 的 calendar query、refresh、verification、TTS 與播放器流程能由同一個 `run_id` 重建，同時避免私人 Calendar URL 與 credentials 進入 log。
+本文件適用於 Blueprint v0.5.1。診斷系統的目標是讓一次 automation execution 的 calendar query、refresh、verification、TTS 與播放器流程能由同一個 `run_id` 重建，同時避免私人 Calendar URL 與 credentials 進入 log。
 
 ## 啟用與收集
 
@@ -29,6 +29,8 @@ Home Assistant 的 condensed log 主要保留近期 warning/error；一般 diagn
 `debug` 另記有 cached event 時的 query window、可用 calendar 數量、事件數、query horizon 與可觀察 player state。
 
 不論層級，沒有 cached event、refresh、candidate、warning 或 error 的一般一分鐘 heartbeat 完全不寫 diagnostic event。啟用 debug 不會產生每分鐘 `heartbeat OK`。
+
+只有實際進入定期更新分支時，才由外層送出 `AUTOMATION_COMPLETE`。停用定期更新後，即使時間符合排程，有活動的課前流程仍會自行記錄完成事件。
 
 ## Safe 與 Detailed
 
@@ -60,7 +62,7 @@ Blueprint 的 diagnostic templates 只組合明確 allowlist 欄位；它不讀�
 每行是單一 JSON object，固定基本欄位如下：
 
 ```json
-{"timestamp":"2026-08-21T18:30:00+08:00","version":"v0.5.0","run_id":"20260821T183000000000-heartbeat","trigger":"heartbeat","level":"normal","event":"REMINDER_CANDIDATE","result":"candidate"}
+{"timestamp":"2026-08-21T18:30:00+08:00","version":"v0.5.1","run_id":"20260821T183000000000-heartbeat","trigger":"heartbeat","level":"normal","event":"REMINDER_CANDIDATE","result":"candidate"}
 ```
 
 - `timestamp`：事件寫入時間。
@@ -105,6 +107,8 @@ Blueprint 的 diagnostic templates 只組合明確 allowlist 欄位；它不讀�
 | `WARNING` | 保留的 warning 類別。 |
 | `ERROR` | 保留的 error 類別。 |
 
+啟用音量恢復時，若 `PLAYER_PLAY_START` 的 `initial_volume` 剛好等於播報音量，該播放器只播放，不會產生設定或恢復音量的事件。
+
 常見 `REMINDER_SKIPPED` reason：
 
 - `calendar_refresh_failed`
@@ -123,7 +127,7 @@ Blueprint 的 diagnostic templates 只組合明確 allowlist 欄位；它不讀�
 - Recorder 的 `purge_keep_days` 管理 Recorder database，不管理 `home-assistant.log` 或 File notification 文字檔。
 - `shell_command` 必須由使用者在全域設定明確建立，HAOS 中在 Home Assistant container 內執行、工具有限且有 timeout。由可攜 Blueprint 帶入刪檔命令不安全，也無法自動安裝。
 
-因此 v0.5.0 只使用不需額外依賴的 `system_log.write`。Home Assistant 的 raw system-log rotation、備份與刪除由安裝環境管理。若使用者另建 File integration 或外部 collector，必須在外部獨立設定 rotation/cleanup；Blueprint 不會宣稱已套用 7 天。
+因此 v0.5.1 只使用不需額外依賴的 `system_log.write`。Home Assistant 的 raw system-log rotation、備份與刪除由安裝環境管理。若使用者另建 File integration 或外部 collector，必須在外部獨立設定 rotation/cleanup；Blueprint 不會宣稱已套用 7 天。
 
 ## 分享給 ChatGPT 或 Codex
 

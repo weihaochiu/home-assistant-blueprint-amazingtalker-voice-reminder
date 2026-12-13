@@ -1,7 +1,7 @@
 blueprint:
-  name: AmazingTalker 多學員課程語音提醒 · v0.5.0
+  name: AmazingTalker 多學員課程語音提醒 · v0.5.1
   description: >-
-    版本：v0.5.0。最低 Home Assistant：2026.1.0。
+    版本：v0.5.1。最低 Home Assistant：2026.1.0。
     AmazingTalker Multi-Learner Voice Reminder。從多個 Remote Calendar 行事曆讀取課程，
     提供每日摘要、可自訂課前提醒、取消/改期前重新確認、多播放器播報與個別音量恢復。
     本專案非 AmazingTalker 官方專案。AmazingTalker Calendar URL 是私人讀取網址，請勿公開。
@@ -16,7 +16,7 @@ blueprint:
       name: 學員行事曆
       icon: mdi:calendar-account
       description: >-
-        目前 Blueprint：v0.5.0。每位學員需先建立一個 Remote Calendar。至少新增一筆。
+        目前 Blueprint：v0.5.1。每位學員需先建立一個 Remote Calendar。至少新增一筆。
         Calendar URL 是私人讀取網址，不可貼到 GitHub、Issue 或公開論壇。
       input:
         learners:
@@ -79,6 +79,7 @@ blueprint:
           name: 恢復各播放器原音量
           description: >-
             播放前分別記錄音量，並在估算語音結束及播放器狀態穩定後逐台恢復。
+            開啟時，若原音量已等於播報音量，該台只播放，不設定或還原音量。
             播放器未提供 volume_level 時會安全跳過；完成判定為 best effort。
           default: true
           selector:
@@ -591,6 +592,8 @@ variables:
       {%- endif -%}
     {%- endfor -%}
     {{- ns.items | sort -}}
+  # 到期只表示時間符合。只有實際進入定期更新分支時，才由外層送出完成事件。
+  scheduled_refresh_started: false
   scheduled_update_due: >-
     {%- set run_time = as_local(as_datetime(check_time | float(0))) -%}
     {%- set configured_time = schedule_time | string | trim -%}
@@ -666,7 +669,7 @@ actions:
           message: >-
             {%- set base = {
               'timestamp': now().isoformat(),
-              'version': 'v0.5.0',
+              'version': 'v0.5.1',
               'run_id': diagnostic_run_id,
               'trigger': diagnostic_trigger,
               'level': diagnostic_event_level | default('normal'),
@@ -689,6 +692,7 @@ actions:
         value_template: "{{ scheduled_update_due }}"
     then:
       - variables:
+          scheduled_refresh_started: true
           diagnostic_flow_started: true
           diagnostic_header_emitted: true
           scheduled_unavailable_calendars: >-
@@ -779,7 +783,7 @@ actions:
           logger: blueprints.weihaochiu.amazingtalker_voice_reminder
           message: >-
             [run_id={{ diagnostic_run_id }}] [WARNING]
-            AmazingTalker Voice Reminder v0.5.0 detected a legacy scheduled-refresh
+            AmazingTalker Voice Reminder v0.5.1 detected a legacy scheduled-refresh
             value; scheduled refresh is disabled until a structured schedule is saved.
             Morning summaries and pre-class reminders remain active.
         continue_on_error: true
@@ -1022,6 +1026,11 @@ actions:
                       {% endif %}
                     {% endfor %}
                     {{ ns.items }}
+                  # 平行播報可能讀到前一次的暫時音量。已在目標音量的播放器仍播放，
+                  # 但本次不寫入音量，也不會在稍後把該暫時值寫回去。
+                  volume_targets: >-
+                    {{ player_snapshots | rejectattr('volume', 'eq',
+                       announcement_volume_input | float(0.8)) | list }}
                   speech_wait_seconds: >-
                     {{ [[((announcement_message | length) / 3) | round(0, 'ceil') | int + 6, 8] | max, 120] | min }}
               - variables:
@@ -1062,7 +1071,7 @@ actions:
                 value_template: "{{ player_snapshots | count > 0 }}"
               - alias: 分別設定每台可用播放器音量
                 repeat:
-                  for_each: "{{ player_snapshots }}"
+                  for_each: "{{ volume_targets }}"
                   sequence:
                     - action: media_player.volume_set
                       target:
@@ -1136,7 +1145,7 @@ actions:
                 continue_on_timeout: true
               - alias: 分別恢復原始音量；沒有 volume_level 時跳過
                 repeat:
-                  for_each: "{{ player_snapshots if restore_original_volume_input else [] }}"
+                  for_each: "{{ volume_targets if restore_original_volume_input else [] }}"
                   sequence:
                     - variables:
                         diagnostic_event: PLAYER_VOLUME_RESTORE
@@ -1788,7 +1797,7 @@ actions:
               diagnostic_emit: >-
                 {{ diagnostic_flow_started | default(false)
                    and reminder_message | trim | length == 0
-                   and not scheduled_update_due }}
+                   and not scheduled_refresh_started }}
               diagnostic_details: "{{ {'reason': 'no_playback_required'} }}"
           - *emit_diagnostic
           - alias: 沒有待提醒課程時不改音量也不播放
@@ -1804,7 +1813,7 @@ actions:
               diagnostic_event: AUTOMATION_COMPLETE
               diagnostic_result: completed
               diagnostic_event_level: normal
-              diagnostic_emit: "{{ not scheduled_update_due }}"
+              diagnostic_emit: "{{ not scheduled_refresh_started }}"
               diagnostic_details: "{{ {'announcement_kind': 'pre_class_reminder'} }}"
           - *emit_diagnostic
 
@@ -1812,9 +1821,6 @@ actions:
       diagnostic_event: AUTOMATION_COMPLETE
       diagnostic_result: completed
       diagnostic_event_level: normal
-      diagnostic_emit: >-
-        {{ enable_scheduled_update_input
-           and diagnostic_trigger == 'heartbeat'
-           and scheduled_update_due }}
+      diagnostic_emit: "{{ scheduled_refresh_started }}"
       diagnostic_details: "{{ {'completed_at': now().isoformat()} }}"
   - *emit_diagnostic

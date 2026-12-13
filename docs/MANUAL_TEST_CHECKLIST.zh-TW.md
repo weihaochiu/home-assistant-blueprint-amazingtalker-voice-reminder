@@ -5,8 +5,8 @@
 ## 測試前準備
 
 - [ ] Home Assistant 2026.1.0 以上，且已備份 automation。
-- [ ] Blueprint 標題顯示「AmazingTalker 多學員課程語音提醒 · v0.5.0」。
-- [ ] 第一個 section description 顯示「目前 Blueprint：v0.5.0」。
+- [ ] Blueprint 標題顯示「AmazingTalker 多學員課程語音提醒 · v0.5.1」。
+- [ ] 第一個 section description 顯示「目前 Blueprint：v0.5.1」。
 - [ ] 已建立測試 TTS；第一輪使用 Google Translate TTS。
 - [ ] 已選至少一台播放器；HomePod Mini 先確認 Apple TV 整合可播放一般媒體。
 - [ ] 「設定 → 系統 → 網路」本機 URL 可由播放器存取。
@@ -95,6 +95,7 @@ AmazingTalker 若不能建立任意暫時課程，可使用受控私人測試 Ca
 - [ ] Normal 與 Debug 都不為完全空白 heartbeat 寫入 `AUTOMATION_START`、`HEARTBEAT_ACTIONABLE` 或 `CALENDAR_QUERY_RESULT`。
 - [ ] 分別測試課前刷新、快取查詢失敗、Debug 查到課程，以及定期更新與提醒同分鐘發生。每個有上述活動的 `run_id` 都只有一筆 `AUTOMATION_START`。
 - [ ] 同次 execution 的所有 JSON lines 使用完全相同 `run_id`。
+- [ ] 關閉定期更新、保留每天 07:00 的設定。分別讓該分鐘只有課前刷新或有播報，確認各有一筆 `AUTOMATION_START` 和一筆 `AUTOMATION_COMPLETE`。完全沒有活動時不寫紀錄。
 - [ ] 每行都有 `timestamp`、`version`、`run_id`、`trigger`、`level`、`event` 與 `result`。
 - [ ] Calendar refresh 的 `completed` 只在 `last_reported` 前進時出現；未前進為 `failed`。
 - [ ] Player action 沒有 success response 時顯示 `action_dispatched`，不顯示假的 `success`。
@@ -111,6 +112,8 @@ AmazingTalker 若不能建立任意暫時課程，可使用受控私人測試 Ca
 - [ ] 單台 unavailable 時其他台仍播放/恢復。
 - [ ] 關閉恢復時播報後保持 announcement volume。
 - [ ] 沒有 `volume_level` 的播放器安全跳過。
+- [ ] 啟用音量恢復，讓早晨摘要與課前提醒在同一播放器重疊。若第二次讀到的音量等於播報音量，確認第二次仍送出播放要求，但沒有設定或還原音量。兩次結束後比對原音量，記錄是否發生中斷或中途降音量。
+- [ ] 重疊期間確認下一分鐘的 heartbeat 仍能開始，較早執行的 `check_time` 和 `check_minute` 保持不變。
 
 ## announce、媒體恢復及四種組合
 

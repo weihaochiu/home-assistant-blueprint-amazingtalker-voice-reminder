@@ -2,7 +2,7 @@
 
 [繁體中文](README.zh-TW.md)
 
-**Current Blueprint version: v0.5.0**
+**Current Blueprint version: v0.5.1**
 
 **Minimum Home Assistant: 2026.1.0**
 
@@ -294,7 +294,7 @@ The scheduled forced refresh only makes an additional Remote Calendar update req
 
 This release removes the old `update_time`, `update_weekday`, and `update_month_day` inputs and scalar schedule runtime. The official Home Assistant 2026.1.0 [Blueprint instance schema](https://github.com/home-assistant/core/blob/2026.1.0/homeassistant/components/blueprint/schemas.py) permits extra stored input keys, while [`BlueprintInputs`](https://github.com/home-assistant/core/blob/2026.1.0/homeassistant/components/blueprint/models.py) only rejects missing inputs declared by the new Blueprint. Those three stale keys are therefore ignored and do not by themselves invalidate the automation or Blueprint.
 
-An old `update_frequency: daily`, `weekly`, or `monthly` scalar cannot describe the new weekday or month-day selections. The runtime fails safe by disabling **scheduled refresh** until a structured schedule is saved; it does not silently choose Monday, daily at 07:00, or another default. While scheduled refresh is enabled and the scalar remains, v0.5.0 writes a migration warning to `system_log` at local `00:00`, normally at most once per day. Morning summaries, pre-class refresh, reminders, verification, and TTS remain independent.
+An old `update_frequency: daily`, `weekly`, or `monthly` scalar cannot describe the new weekday or month-day selections. The runtime fails safe by disabling **scheduled refresh** until a structured schedule is saved; it does not silently choose Monday, daily at 07:00, or another default. While scheduled refresh is enabled and the scalar remains, v0.5.1 writes a migration warning to `system_log` at local `00:00`, normally at most once per day. Morning summaries, pre-class refresh, reminders, verification, and TTS remain independent.
 
 After updating the Blueprint:
 
@@ -340,7 +340,7 @@ The pre-class list also shows complete examples:
 
 One selected style stays fixed. Two or more use pure random once after final verification for each actual playback; consecutive repeats are allowed. Every sentence in one merged playback uses the same selected style, while `{names}` and `{minutes}` remain dynamic.
 
-`names` comes from `spoken_name` and identifies the AmazingTalker Calendar/account. v0.5.0 does not parse a teacher name from the event summary. The summary remains part of the fallback event identity used for cancellation and reschedule verification.
+`names` comes from `spoken_name` and identifies the AmazingTalker Calendar/account. v0.5.1 does not parse a teacher name from the event summary. The summary remains part of the fallback event identity used for cancellation and reschedule verification.
 
 A one-minute heartbeat is required because Home Assistant cannot dynamically create calendar triggers from an arbitrary-length Blueprint input. Each run captures `check_time` and a fixed minute anchor, so a delayed older run never substitutes a new `now()`.
 
@@ -360,9 +360,9 @@ The automation uses `parallel` with a limit of 10. `single` could drop the next 
 
 ## Multiple players, volume, and media resume
 
-Each available player is snapshotted and receives independent volume, playback, and restore actions. An unknown, unavailable, or failing player does not block others. Different brands are not promised to be synchronized.
+Each available player receives a separate playback request. An unknown, unavailable, or failing player does not block others. Different brands are not promised to be synchronized.
 
-With restoration enabled, the Blueprint estimates a minimum speech duration, waits, lets buffering settle for up to 10 more seconds, then restores each reported original volume. Players expose no universal reliable “this TTS item ended” signal, so completion is best effort; missing `volume_level` is safely skipped.
+With restoration enabled, a player whose reported `volume_level` exactly matches the announcement volume still plays the message. This run skips both volume writes for that player, so it cannot restore another run's temporary setting. For other players, the Blueprint waits for the estimated speech duration and up to 10 more seconds for buffering, then restores the original volume if available.
 
 `attempt_media_resume` and `restore_original_volume` are independent, supporting all four combinations.
 
@@ -427,14 +427,14 @@ This Blueprint does not automatically check for or install updates. The displaye
 
 After re-importing, open the automation editor and confirm both visible markers:
 
-- Blueprint title: `AmazingTalker 多學員課程語音提醒 · v0.5.0`
-- First section description: `目前 Blueprint：v0.5.0`
+- Blueprint title: `AmazingTalker 多學員課程語音提醒 · v0.5.1`
+- First section description: `目前 Blueprint：v0.5.1`
 
 If an older version is still shown, go to **Settings → Automations & scenes → Blueprints**, select the three-dot menu for the AmazingTalker Blueprint, choose **Re-import blueprint**, and then reopen the automation. Home Assistant documents this as the supported update path for imported community Blueprints.
 
 ## Known limitations
 
-- **Overlapping announcements can interrupt speech or leave a player at the announcement volume.** Parallel runs share no player lock. If a morning summary and a reminder overlap on the same player, the second run can save the first run's temporary volume and restore it last. Schedule the summary far enough from reminders for playback and volume restoration to finish.
+- **Overlapping announcements can interrupt speech or change the volume mid-message.** Parallel runs share no player lock. The first run may restore its volume while the second is speaking. Delayed or rounded volume reports can also prevent an exact match. Leave time between the morning summary and reminders for playback and volume restoration to finish.
 - A morning-cached cancellation can be suppressed after a successful pre-class refresh or final verification.
 - A completely new lesson absent from old cache cannot trigger its own discovery refresh; it depends on built-in polling or scheduled refresh.
 - The official `calendar.get_events` response does not currently expose Remote Calendar UID, so current confirmation uses calendar/start/end/summary; UID matching activates only if that field becomes available.
@@ -451,4 +451,4 @@ Only official sources are used: [AmazingTalker calendar instructions](https://am
 
 ## Version and license
 
-Current Blueprint version: `v0.5.0`; see [CHANGELOG.md](CHANGELOG.md). Licensed under [MIT](LICENSE), © 2026 weihaochiu.
+Current Blueprint version: `v0.5.1`; see [CHANGELOG.md](CHANGELOG.md). Licensed under [MIT](LICENSE), © 2026 weihaochiu.

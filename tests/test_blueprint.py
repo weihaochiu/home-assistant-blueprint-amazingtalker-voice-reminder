@@ -6,6 +6,7 @@ from ast import literal_eval
 from datetime import datetime, timedelta, timezone
 import importlib
 import json
+import os
 from pathlib import Path
 import re
 from urllib.parse import parse_qs, quote_plus, urlparse
@@ -182,8 +183,8 @@ class CalendarStates(dict):
         return self.get(entity, {}).get("state", "unknown")
 
 
-def lesson(minutes=30, **fields) -> dict:
-    start = CHECK_TIME + timedelta(minutes=minutes)
+def lesson(minutes=30, *, base=CHECK_TIME, **fields) -> dict:
+    start = base + timedelta(minutes=minutes)
     return {
         "start": start.isoformat(),
         "end": (start + timedelta(minutes=50)).isoformat(),
@@ -305,7 +306,7 @@ WEEKDAYS = [
 
 def test_yaml_loads_and_metadata_is_correct(blueprint: dict) -> None:
     metadata = blueprint["blueprint"]
-    assert metadata["name"] == "AmazingTalker 多學員課程語音提醒 · v0.5.0"
+    assert metadata["name"] == f"AmazingTalker 多學員課程語音提醒 · v{VERSION}"
     assert metadata["domain"] == "automation"
     assert metadata["author"] == "weihaochiu"
     assert metadata["source_url"] == SOURCE_URL
@@ -313,16 +314,41 @@ def test_yaml_loads_and_metadata_is_correct(blueprint: dict) -> None:
 
 
 def test_version_is_consistent_across_release_surfaces(blueprint: dict) -> None:
-    assert VERSION == "0.5.0"
+    assert re.fullmatch(r"\d+\.\d+\.\d+", VERSION)
     displayed = f"v{VERSION}"
     metadata = blueprint["blueprint"]
-    assert displayed in metadata["name"]
-    assert displayed in metadata["description"]
+    assert metadata["name"].endswith(f" · {displayed}")
+    assert metadata["description"].startswith(f"版本：{displayed}。")
+    marker = f"目前 Blueprint：{displayed}"
     first_section = next(iter(metadata["input"].values()))
-    assert displayed in first_section["description"]
-    assert displayed in (ROOT / "README.md").read_text(encoding="utf-8")
-    assert displayed in (ROOT / "README.zh-TW.md").read_text(encoding="utf-8")
-    assert displayed in (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert first_section["description"].startswith(f"{marker}。")
+    warning = find_top_action(blueprint, "舊 scalar 排程每日遷移警告")
+    assert any(f"Voice Reminder {displayed} " in step.get("data", {}).get("message", "") for step in warning["then"])
+
+    for filename, label in [
+        ("README.md", "Current Blueprint version: "),
+        ("README.zh-TW.md", "目前 Blueprint 版本："),
+    ]:
+        readme = (ROOT / filename).read_text(encoding="utf-8")
+        assert f"**{label}{displayed}**" in readme
+        assert f"{label}`{displayed}`" in readme
+        assert f"`{metadata['name']}`" in readme
+        assert f"`{marker}`" in readme
+
+    manual = (ROOT / "docs/MANUAL_TEST_CHECKLIST.zh-TW.md").read_text(encoding="utf-8")
+    assert metadata["name"] in manual and marker in manual
+    guide = (ROOT / "docs/DIAGNOSTIC_LOGGING.md").read_text(encoding="utf-8")
+    assert f"Blueprint {displayed}。" in guide
+    example = next(line for line in guide.splitlines() if line.startswith('{"timestamp"'))
+    assert json.loads(example)["version"] == displayed
+    changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    latest = next(line for line in changelog.splitlines() if line.startswith("## "))
+    assert latest.startswith(f"## {displayed} - ")
+
+    # A release tag build must identify the same version as the checked-out files.
+    ref = os.environ.get("GITHUB_REF", "")
+    if ref.startswith("refs/tags/v"):
+        assert ref == f"refs/tags/{displayed}"
 
 
 def test_all_input_references_are_declared_and_used(blueprint: dict) -> None:
@@ -466,7 +492,7 @@ def test_diagnostic_emitter_renders_one_valid_json_line(blueprint: dict) -> None
     payload = json.loads(rendered)
     assert payload == {
         "timestamp": "2026-08-21T18:30:00+00:00",
-        "version": "v0.5.0",
+        "version": f"v{VERSION}",
         "run_id": "20260821T183000000000-heartbeat",
         "trigger": "heartbeat",
         "level": "normal",
@@ -695,6 +721,50 @@ def test_heartbeat_headers_in_assignment_order(
     render_variables(find_variable_block(heartbeat, "working_events"), context)
     check_header("candidates", candidate_header)
     assert emitted == expected
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("work", ["empty", "refresh", "playback"])
+def test_default_schedule_minute_completes_each_active_heartbeat_once(
+    blueprint: dict, enabled: bool, work: str
+) -> None:
+    moment = CHECK_TIME.replace(hour=7, minute=0)
+    events = [] if work == "empty" else [lesson(60 if work == "refresh" else 30, base=moment)]
+    agenda = {"calendar.test": {"events": events}}
+    context = render_calendar_query(
+        blueprint, agenda, moment=moment, enable_scheduled_update=enabled,
+        enable_diagnostic_logging=True, verify_before_each_reminder=False,
+    )
+    assert context["scheduled_update_due"] is True
+    schedule = find_top_action(blueprint, "符合排程時定期強制更新")
+    heartbeat = trigger_sequence(blueprint, "heartbeat")
+    emitter = blueprint["actions"][0]["if"][0]["value_template"]
+    emitted = []
+
+    def record(variables: dict) -> None:
+        render_variables(variables, context)
+        if render_native(emitter, context):
+            emitted.append(context["diagnostic_event"])
+
+    if all(render_native(c["value_template"], context) for c in schedule["if"] if c["condition"] == "template"):
+        record(find_variables_for_event(schedule, "AUTOMATION_START"))
+
+    # Run the heartbeat's top-level assignments in order. The no-playback
+    # condition ends this branch, then the outer sequence resumes.
+    context.update(refresh_successful_calendars=[], refreshed_agenda={})
+    for step in heartbeat:
+        if step.get("condition") == "template" and not render_native(step["value_template"], context):
+            break
+        variables = step.get("variables", {})
+        if variables.get("diagnostic_event") in {"AUTOMATION_START", "AUTOMATION_COMPLETE"}:
+            record(variables)
+        elif {"working_events", "confirmed_candidates", "diagnostic_flow_started"} & variables.keys():
+            render_variables(variables, context)
+    for step in blueprint["actions"]:
+        if step.get("variables", {}).get("diagnostic_event") == "AUTOMATION_COMPLETE":
+            record(step["variables"])
+    assert bool(context["reminder_message"]) is (work == "playback")
+    assert emitted == (["AUTOMATION_START", "AUTOMATION_COMPLETE"] if enabled or events else [])
 
 
 def test_all_system_log_actions_use_one_logger_and_nonblocking_warnings(
@@ -1629,7 +1699,8 @@ def test_final_verification_fails_closed(blueprint: dict, failure: str) -> None:
     assert context["reminder_message"] == ""
 
 
-def test_update_targets_are_unique_per_stage(blueprint: dict) -> None:
+@pytest.mark.parametrize("verification", ["unchanged", "missing", "confirmed"])
+def test_update_targets_are_unique_per_stage(blueprint: dict, verification: str) -> None:
     agenda = {"calendar.test": {"events": [lesson(), lesson(summary="Second")]}}
     context = render_calendar_query(
         blueprint, agenda, pre_class_refresh_minutes=30,
@@ -1640,11 +1711,45 @@ def test_update_targets_are_unique_per_stage(blueprint: dict) -> None:
     update = next(step for step in schedule["then"] if step.get("action") == "homeassistant.update_entity")
     assert context["scheduled_update_due"]
     assert render_native(update["target"]["entity_id"], context) == ["calendar.test"]
-    assert context["refresh_calendars"] == ["calendar.test"]
-    context.update(refresh_successful_calendars=["calendar.test"], refreshed_agenda=agenda)
+
+    refresh, verify = [
+        step["repeat"] for step in trigger_sequence(blueprint, "heartbeat")
+        if any(action.get("action") == "homeassistant.update_entity"
+               for action in step.get("repeat", {}).get("sequence", []))
+    ]
+
+    def update_targets(repeat: dict) -> list[str]:
+        targets = []
+        for entity in render_native(repeat["for_each"], context):
+            iteration = dict(context, repeat={"item": entity})
+            for step in repeat["sequence"]:
+                if "variables" in step:
+                    render_variables(step["variables"], iteration)
+                if step.get("action") == "homeassistant.update_entity":
+                    targets.append(render_native(step["target"]["entity_id"], iteration))
+        return targets
+
+    # Both earlier updates reported new states before the final verification snapshot.
+    state = context["states"]["calendar.test"]
+    state["last_reported"] += timedelta(seconds=2)
+    render_variables(find_variable_block(blueprint, "refresh_snapshots"), context)
+    assert update_targets(refresh) == ["calendar.test"]
+    state["last_reported"] += timedelta(seconds=2)
+    render_variables(find_variable_block(blueprint, "refresh_successful_calendars"), context)
+    assert context["refresh_successful_calendars"] == ["calendar.test"]
+    context["refreshed_agenda"] = agenda
     render_variables(find_variable_block(blueprint, "working_events"), context)
     assert len(context["reminder_candidates"]) == 2
-    assert context["verify_calendars"] == ["calendar.test"]
+    assert update_targets(verify) == ["calendar.test"]
+    assert context["verify_snapshots"] == [{"calendar": "calendar.test", "before": state["last_reported"].timestamp()}]
+    if verification != "unchanged":
+        state["last_reported"] += timedelta(seconds=2)
+    render_variables(find_variable_block(blueprint, "verified_calendar_entities"), context)
+    assert context["verified_calendar_entities"] == ([] if verification == "unchanged" else ["calendar.test"])
+    context["verified_agenda"] = {"calendar.test": {"events": []}} if verification == "missing" else agenda
+    render_variables(find_variable_block(blueprint, "confirmed_candidates"), context)
+    assert len(context["confirmed_candidates"]) == (2 if verification == "confirmed" else 0)
+    assert bool(context["reminder_message"]) is (verification == "confirmed")
 
 
 @pytest.mark.parametrize(
@@ -1657,12 +1762,15 @@ def test_player_snapshot_playback_and_restore(blueprint: dict, restore_volume: b
         "media_player.two": "playing",
         "media_player.offline": "unavailable",
         "media_player.missing_volume": "idle",
+        "media_player.at_target": "playing",
     }
     volumes = {"media_player.one": 0.2, "media_player.two": 0.6}
+    reported = {**volumes, "media_player.at_target": 0.55}
     context = {
         "media_players_input": list(states),
         "states": states.get,
-        "state_attr": lambda player, attr: volumes.get(player) if attr == "volume_level" else None,
+        "state_attr": lambda player, attr: reported.get(player) if attr == "volume_level" else None,
+        "announcement_volume_input": 0.55,
         "restore_original_volume_input": restore_volume,
         "attempt_media_resume_input": resume_media,
         "morning_message": "測試 & 播報",
@@ -1676,9 +1784,11 @@ def test_player_snapshot_playback_and_restore(blueprint: dict, restore_volume: b
     render_variables(find_variable_block(playback, "player_snapshots"), context)
     snapshots = context["player_snapshots"]
     assert [item["entity_id"] for item in snapshots] == [
-        "media_player.one", "media_player.two", "media_player.missing_volume",
+        "media_player.one", "media_player.two", "media_player.missing_volume", "media_player.at_target",
     ]
-    assert [item["volume"] for item in snapshots] == ([0.2, 0.6, None] if restore_volume else [None] * 3)
+    assert [item["volume"] for item in snapshots] == ([0.2, 0.6, None, 0.55] if restore_volume else [None] * 4)
+    set_volume = next(step["repeat"] for step in playback if step.get("alias", "").startswith("分別設定"))
+    assert render_native(set_volume["for_each"], context) == (snapshots[:-1] if restore_volume else snapshots)
 
     play = next(
         step for step in walk(playback)
@@ -1704,6 +1814,40 @@ def test_player_snapshot_playback_and_restore(blueprint: dict, restore_volume: b
             entity = render_native(action["target"]["entity_id"], context)
             restored[entity] = render_native(action["data"]["volume_level"], context)
     assert restored == (volumes if restore_volume else {})
+
+
+def test_overlapping_playback_does_not_restore_temporary_volume(blueprint: dict) -> None:
+    morning = next(
+        step["sequence"] for step in trigger_sequence(blueprint, "morning_summary")
+        if step.get("alias") == "播放早晨摘要"
+    )
+    reminder = next(
+        step["sequence"] for step in trigger_sequence(blueprint, "heartbeat")
+        if step.get("alias") == "播放合併後的課前提醒"
+    )
+    assert reminder[-1]["sequence"] is morning
+    set_volume, play, restore = [
+        step["repeat"] for step in morning if "repeat" in step and "alias" in step
+    ]
+    initial = {
+        "media_players_input": ["media_player.test"],
+        "states": lambda _: "playing",
+        "restore_original_volume_input": True,
+        "announcement_volume_input": 0.8,
+        "morning_message": "test",
+    }
+    first = dict(initial, state_attr=lambda *_: 0.2)
+    render_variables(find_variable_block(morning, "player_snapshots"), first)
+    targets = render_native(set_volume["for_each"], first)
+    assert [item["volume"] for item in targets] == [0.2]
+    temporary = render_native(set_volume["sequence"][0]["data"]["volume_level"], first)
+    second = dict(initial, state_attr=lambda *_: temporary, reminder_message="test")
+    render_variables(reminder[0]["variables"], second)
+    render_variables(find_variable_block(reminder, "player_snapshots"), second)
+    assert render_native(set_volume["for_each"], second) == []
+    assert [item["entity_id"] for item in render_native(play["for_each"], second)] == ["media_player.test"]
+    assert [item["volume"] for item in render_native(restore["for_each"], first)] == [0.2]
+    assert render_native(restore["for_each"], second) == []
 
 
 def test_unavailable_calendar_is_filtered(blueprint: dict) -> None:
@@ -1816,7 +1960,7 @@ def test_diagnostic_jsonl_example_is_valid_fake_safe_data() -> None:
     for line in lines:
         payload = json.loads(line)
         assert {"timestamp", "version", "run_id", "trigger", "level", "event", "result"} <= payload.keys()
-        assert payload["version"] == "v0.5.0"
+        assert payload["version"] == f"v{VERSION}"
         run_ids.add(payload["run_id"])
     assert len(run_ids) == 1
     combined = "\n".join(lines).lower()
@@ -1847,11 +1991,16 @@ def test_backup_zip_manifest_exclusions_verification_and_retention(
     nested = tmp_path / "nested"
     nested.mkdir()
     (nested / "source.yaml").write_text("included", encoding="utf-8")
+    guide = nested / "backup" / "guide.md"
+    guide.parent.mkdir()
+    guide.write_text("included", encoding="utf-8")
     for name in (
         "ignored.pyc", "ignored.tmp", ".env", ".env.local", ".ENV.production",
         "private.PeM", "private.KEY", "cert.p12", "cert.pfx", "calendar.ics", "secrets.yaml",
+        "Credentials.JSON", "token.json", "private.PPK", "private.key.backup",
+        "credentials.json.bak", "copy.pem.old.zip", "token.json.backup",
     ):
-        (nested / name).write_text("excluded", encoding="utf-8")
+        (guide.parent / name).write_text("excluded", encoding="utf-8")
 
     created = [backup_module.create_backup() for _ in range(12)]
     backups = sorted((tmp_path / "BACKUP").glob("*.zip"))
@@ -1862,12 +2011,31 @@ def test_backup_zip_manifest_exclusions_verification_and_retention(
 
     with zipfile.ZipFile(backups[-1]) as archive:
         assert archive.testzip() is None
-        assert set(archive.namelist()) == {"source.txt", "nested/source.yaml", "BACKUP_MANIFEST.txt"}
+        assert set(archive.namelist()) == {
+            "source.txt", "nested/source.yaml", "nested/backup/guide.md", "BACKUP_MANIFEST.txt",
+        }
         manifest = archive.read("BACKUP_MANIFEST.txt").decode("utf-8")
         assert "repository:" in manifest
         assert "branch: main" in manifest
         assert "HEAD SHA: 0123456789abcdef" in manifest
         assert "git status:" in manifest
+
+
+def test_backup_excludes_hard_link_aliases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    backup = importlib.import_module("scripts.create_backup")
+    root = tmp_path / "repo"
+    root.mkdir()
+    monkeypatch.setattr(backup, "ROOT", root)
+    monkeypatch.setattr(backup, "BACKUP_DIR", root / "BACKUP")
+    (root / "ordinary.txt").write_text("include", encoding="utf-8")
+    for secret, alias in [(tmp_path / "outside.txt", "external.txt"), (root / ".env", "internal.txt")]:
+        secret.write_text("synthetic", encoding="utf-8")
+        try:
+            (root / alias).hardlink_to(secret)
+        except PermissionError:
+            pytest.skip("This environment does not allow creating test hard links")
+        assert secret.stat().st_nlink == 2
+    assert [rel.as_posix() for _, rel in backup.source_files()] == ["ordinary.txt"]
 
 
 def test_backup_skips_file_links_and_redirected_directories(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

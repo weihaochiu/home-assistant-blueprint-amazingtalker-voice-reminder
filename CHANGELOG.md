@@ -2,6 +2,23 @@
 
 All notable changes to this project are documented here.
 
+## v0.5.1 - 2026-12-13
+
+### Fixed
+
+- Emit one diagnostic header for an active heartbeat and keep its completion event when scheduled refresh is disabled at the configured time.
+- Use the first entry for each calendar in both morning summaries and reminders.
+- Keep unrelated reminders eligible when a targeted calendar refresh or follow-up query fails. Final verification still requires a new state report and a matching lesson.
+- With volume restoration enabled, skip both volume writes for a player already at the announcement volume. Overlapping announcements can still interrupt one another.
+
+### Security
+
+- Exclude credentials, private key copies, hard-linked files and symbolic links from source backups. Skip the repository's backup output directory while preserving ordinary nested folders named `backup`.
+
+### Tests
+
+- Render the Blueprint templates for diagnostics, schedules, reminders, verification and playback. Check version markers against `VERSION` across the Blueprint, documentation and example logs.
+
 ## v0.5.0 - 2026-08-21
 
 ### Added

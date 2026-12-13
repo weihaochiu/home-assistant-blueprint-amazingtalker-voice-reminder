@@ -13,21 +13,25 @@ BACKUP_DIR = ROOT / "BACKUP"
 KEEP_LATEST = 10
 EXCLUDED_NAMES = {
     ".git",
-    "backup",
     ".venv",
     "venv",
     "__pycache__",
     ".pytest_cache",
     ".storage",
     ".ssh",
+}
+SENSITIVE_NAMES = {
     ".netrc",
+    "credentials.json",
+    "token.json",
+    "tokens.json",
     "secrets.yaml",
     "secrets.yml",
     "id_rsa",
     "id_ed25519",
     "id_ecdsa",
 }
-EXCLUDED_SUFFIXES = (".pyc", ".tmp", ".pem", ".key", ".p12", ".pfx", ".ics")
+EXCLUDED_SUFFIXES = (".pyc", ".tmp", ".pem", ".key", ".p12", ".pfx", ".ppk", ".ics")
 
 
 def git(*args: str) -> str:
@@ -48,17 +52,29 @@ def is_link(path: Path) -> bool:
     return path.is_symlink() or path.resolve() != path
 
 
+def excluded_name(name: str) -> bool:
+    name = name.casefold()
+    if name in EXCLUDED_NAMES or name.startswith(".env"):
+        return True
+    # Check each stem too, so private.key.backup and credentials.json.bak stay out.
+    while name:
+        if name in SENSITIVE_NAMES or name.endswith(EXCLUDED_SUFFIXES):
+            return True
+        name = name.rpartition(".")[0]
+    return False
+
+
 def source_files(directory: Path | None = None):
     for path in sorted((directory or ROOT).iterdir()):
-        name = path.name.casefold()
-        if name in EXCLUDED_NAMES or name.startswith(".env") or name.endswith(EXCLUDED_SUFFIXES):
+        if path == BACKUP_DIR or excluded_name(path.name):
             continue
         # Skip links before descent, including aliases of excluded files inside ROOT.
         if is_link(path):
             continue
         if path.is_dir():
             yield from source_files(path)
-        elif path.is_file():
+        # A hard link can give an excluded or external file an innocuous name.
+        elif path.is_file() and path.stat().st_nlink == 1:
             yield path, path.relative_to(ROOT)
 
 
