@@ -251,7 +251,7 @@ https://github.com/weihaochiu/home-assistant-blueprint-amazingtalker-voice-remin
 
 | Input | 預設 | 實際行為 |
 | --- | --- | --- |
-| `learners` | 必填 | 可重複新增；必填 `calendar_entity`、選填 `spoken_name`；至少一個有效 calendar。 |
+| `learners` | 必填 | 至少加入一個有效行事曆。每筆必填 `calendar_entity`、選填 `spoken_name`。同一行事曆重複加入時，早晨摘要和課前提醒都只採用第一筆設定。 |
 | `media_players` | 必填 | 一個或多個播放器；錯誤逐台隔離。 |
 | `tts_entity` | 必填 | TTS media-source 使用的 provider entity。 |
 | `tts_language` | `zh-tw` | 傳給 TTS 的語言。 |
@@ -345,7 +345,9 @@ https://github.com/weihaochiu/home-assistant-blueprint-amazingtalker-voice-remin
 
 Home Assistant 無法從任意長度 input 動態產生 calendar triggers，因此使用每分鐘 heartbeat。每次開始保存 `check_time` 與固定比較分鐘；舊 parallel 執行不會延遲後改用新的 `now()`。
 
-每分鐘 `calendar.get_events` 只讀 coordinator 記憶體，不會無條件 `update_entity`。只有定期排程、課前刷新點與每段實際提醒前最後確認可強制更新；同一 heartbeat 的 calendar target 會去重。
+每分鐘的 `calendar.get_events` 只讀 Remote Calendar 快取。定期更新、課前重新同步和播放前最後確認會**各自去重**，每個階段對同一行事曆最多呼叫一次 `update_entity`。三個階段碰在同一分鐘時，同一行事曆最多會收到三次更新要求。即使稍早已更新，最後確認仍會再查一次最新資料。
+
+課前重新同步後，只重查 `last_reported` 已前進且仍可用的行事曆。若沒有收到重查結果或找不到原課程，就跳過該筆提醒。不需重新同步的行事曆會保留原本的提醒候選，若已啟用最後確認，播放前仍須通過驗證。
 
 最後確認優先比對 ICS `UID`；沒有 UID 時比對 calendar entity、start、end、summary。找不到視為取消；同 UID 但開始時間改變視為改期，舊時間不播。刷新失敗、`last_reported` 未前進、calendar unavailable 或重新查詢找不到事件時，fail-closed 跳過並安全嘗試寫 `system_log` warning。
 
@@ -433,6 +435,7 @@ Linux/macOS 用 `.venv/bin/python`。實機步驟見 [docs/MANUAL_TEST_CHECKLIST
 
 ## 已知限制
 
+- **播報重疊可能中斷語音，或讓播放器停在播報音量。** 平行執行時沒有播放器互斥機制。若早晨摘要和課前提醒在同一台播放器上重疊，後一次執行可能把前一次的暫時音量當成原音量，最後又調回該值。請將早晨摘要與提醒時間錯開，預留播報和音量恢復的時間。
 - 早上快取存在、之後取消的課程，可在成功課前刷新/最後確認後停止提醒。
 - 完全新增加且舊快取不存在的課程，仍依靠內建輪詢或定期強制更新發現。
 - 官方 `calendar.get_events` 目前不公開 Remote Calendar UID，所以現行確認使用 calendar/start/end/summary；只有未來欄位可用時才會啟用 UID 比對。

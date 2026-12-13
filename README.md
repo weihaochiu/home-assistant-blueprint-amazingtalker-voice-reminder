@@ -253,7 +253,7 @@ Then select **Create automation**, add at least one learner and player, choose a
 
 | Input | Default | Behavior |
 | --- | --- | --- |
-| `learners` | Required | Repeatable objects with required `calendar_entity` and optional `spoken_name`; at least one valid calendar is required. |
+| `learners` | Required | Add at least one valid `calendar_entity` with an optional `spoken_name`. If a calendar appears more than once, both the morning summary and pre-class reminders use its first entry. |
 | `media_players` | Required | One or more players; failures are isolated per player. |
 | `tts_entity` | Required | TTS provider used in the media-source URL. |
 | `tts_language` | `zh-tw` | Language sent to the TTS provider. |
@@ -344,7 +344,9 @@ One selected style stays fixed. Two or more use pure random once after final ver
 
 A one-minute heartbeat is required because Home Assistant cannot dynamically create calendar triggers from an arbitrary-length Blueprint input. Each run captures `check_time` and a fixed minute anchor, so a delayed older run never substitutes a new `now()`.
 
-Heartbeat `calendar.get_events` calls only read Remote Calendar coordinator memory. `update_entity` is used only by the schedule, configured pre-class refresh, and final pre-play verification. Targets are de-duplicated inside each heartbeat.
+Heartbeat `calendar.get_events` calls read the Remote Calendar cache. Scheduled refresh, pre-class refresh and final verification each request `update_entity` at most once per calendar **within that stage**. When all three coincide, one calendar can receive three update requests in the same minute. Final verification requests a fresh update even if an earlier stage already ran.
+
+After a pre-class refresh, the Blueprint queries only calendars whose `last_reported` advanced and that remain available. A missing response or missing lesson suppresses the affected reminder. Calendars outside the refresh keep their original candidates and still go through final verification when enabled.
 
 Final verification prefers ICS `UID`; without UID it compares calendar entity, start, end, and summary. Missing means cancelled. A matching UID with changed start means moved, so the old time is not played. If refresh fails, `last_reported` does not advance, the calendar becomes unavailable, or the event cannot be confirmed, the affected reminder is skipped fail-closed. The Blueprint safely attempts a `system_log.write` warning.
 
@@ -432,6 +434,7 @@ If an older version is still shown, go to **Settings â†’ Automations & scenes â†
 
 ## Known limitations
 
+- **Overlapping announcements can interrupt speech or leave a player at the announcement volume.** Parallel runs share no player lock. If a morning summary and a reminder overlap on the same player, the second run can save the first run's temporary volume and restore it last. Schedule the summary far enough from reminders for playback and volume restoration to finish.
 - A morning-cached cancellation can be suppressed after a successful pre-class refresh or final verification.
 - A completely new lesson absent from old cache cannot trigger its own discovery refresh; it depends on built-in polling or scheduled refresh.
 - The official `calendar.get_events` response does not currently expose Remote Calendar UID, so current confirmation uses calendar/start/end/summary; UID matching activates only if that field becomes available.

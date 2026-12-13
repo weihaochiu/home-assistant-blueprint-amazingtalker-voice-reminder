@@ -22,7 +22,7 @@ blueprint:
         learners:
           name: 學員
           description: >-
-            可新增任意數量。播報名稱空白時依序使用行事曆 friendly_name、
+            同一行事曆重複加入時只採用第一筆。播報名稱空白時依序使用行事曆 friendly_name、
             最後使用不含 calendar. 前綴的 entity ID。
           selector:
             object:
@@ -614,15 +614,19 @@ variables:
            and weekday_names[run_time.weekday()] in schedule_weekdays)
          or (schedule_mode == 'monthly'
            and run_time.day in effective.days)) -}}
-  calendar_entities: >-
-    {% set ns = namespace(items=[]) %}
+  # 早晨摘要和課前提醒共用同一份清單，每個行事曆以第一筆設定為準。
+  calendar_names: >-
+    {% set ns = namespace(names={}) %}
     {% for learner in learners_input if learner is mapping %}
       {% set entity = learner.get('calendar_entity', '') | string | trim %}
-      {% if entity.startswith('calendar.') and entity not in ns.items %}
-        {% set ns.items = ns.items + [entity] %}
+      {% if entity.startswith('calendar.') and entity not in ns.names %}
+        {% set requested = learner.get('spoken_name', '') | string | trim %}
+        {% set name = requested or state_attr(entity, 'friendly_name') or entity.split('.', 1)[-1] %}
+        {% set ns.names = dict(ns.names, **{entity: name | string}) %}
       {% endif %}
     {% endfor %}
-    {{ ns.items }}
+    {{ ns.names }}
+  calendar_entities: "{{ calendar_names | list }}"
   normalized_offsets: >-
     {% set ns = namespace(items=[]) %}
     {% for raw in reminder_offsets_input if raw is mapping %}
@@ -904,20 +908,16 @@ actions:
                 {# 建立已排序 timed events；日期型 start 是全天事件，直接忽略。 #}
                 {% set ns = namespace(events=[]) %}
                 {% if morning_agenda is defined %}
-                  {% for learner in learners_input if learner is mapping %}
-                    {% set entity = learner.get('calendar_entity', '') | string | trim %}
-                    {% set requested = learner.get('spoken_name', '') | string | trim %}
-                    {% set fallback = state_attr(entity, 'friendly_name') %}
-                    {% set name = requested if requested else
-                      (fallback if fallback else entity.split('.', 1)[-1]) %}
+                  {% for entity in available_calendars %}
+                    {% set name = calendar_names[entity] %}
                     {% for event in morning_agenda.get(entity, {}).get('events', []) %}
                       {% set raw_start = event.get('start', '') | string %}
                       {% if 'T' in raw_start or ' ' in raw_start %}
                         {% set start = as_local(as_datetime(raw_start)) %}
                         {% set ns.events = ns.events + [{
-                          'learner': name | string,
+                          'learner': name,
                           'start': start,
-                          'sort_key': start.strftime('%Y%m%d%H%M') ~ '|' ~ (name | string)
+                          'sort_key': start.strftime('%Y%m%d%H%M') ~ '|' ~ name
                         }] %}
                       {% endif %}
                     {% endfor %}
@@ -1239,12 +1239,7 @@ actions:
                 {% set ns = namespace(items=[]) %}
                 {% set run_minute = as_local(as_datetime(check_minute | float(0))) %}
                 {% if heartbeat_agenda is defined %}
-                  {% for learner in learners_input if learner is mapping %}
-                    {% set entity = learner.get('calendar_entity', '') | string | trim %}
-                    {% set requested = learner.get('spoken_name', '') | string | trim %}
-                    {% set fallback = state_attr(entity, 'friendly_name') %}
-                    {% set name = requested if requested else
-                      (fallback if fallback else entity.split('.', 1)[-1]) %}
+                  {% for entity in available_calendars %}
                     {% for event in heartbeat_agenda.get(entity, {}).get('events', []) %}
                       {% set raw_start = event.get('start', '') | string %}
                       {% if 'T' in raw_start or ' ' in raw_start %}
@@ -1257,7 +1252,7 @@ actions:
                           entity ~ '|' ~ raw_start ~ '|' ~ (event.get('end', '') | string)
                           ~ '|' ~ (event.get('summary', '') | string) %}
                         {% set ns.items = ns.items + [{
-                          'calendar': entity, 'learner': name | string,
+                          'calendar': entity, 'learner': calendar_names[entity],
                           'start_raw': raw_start,
                           'end_raw': event.get('end', '') | string,
                           'summary': event.get('summary', '') | string,
@@ -1292,24 +1287,19 @@ actions:
                 {% endfor %}
                 {{ ns.items }}
               heartbeat_query_failed: "{{ heartbeat_agenda is not defined }}"
-              diagnostic_flow_started: >-
-                {{ diagnostic_flow_started | default(false)
-                   or refresh_calendars | count > 0
-                   or heartbeat_agenda is not defined
-                   or (diagnostic_level == 'debug' and cached_events | count > 0) }}
-              diagnostic_header_emitted: >-
-                {{ diagnostic_header_emitted | default(false)
-                   or refresh_calendars | count > 0
-                   or heartbeat_agenda is not defined
-                   or (diagnostic_level == 'debug' and cached_events | count > 0) }}
               diagnostic_event: AUTOMATION_START
               diagnostic_result: started
               diagnostic_event_level: normal
+              # HA 依序賦值。先看排程是否已寫過標頭，再記錄本次決定。
               diagnostic_emit: >-
                 {{ not (diagnostic_header_emitted | default(false))
                    and (refresh_calendars | count > 0
-                     or heartbeat_agenda is not defined
+                     or heartbeat_query_failed
                      or (diagnostic_level == 'debug' and cached_events | count > 0)) }}
+              diagnostic_header_emitted: >-
+                {{ diagnostic_header_emitted | default(false) or diagnostic_emit }}
+              diagnostic_flow_started: >-
+                {{ diagnostic_flow_started | default(false) or diagnostic_header_emitted }}
               diagnostic_details: >-
                 {{ {
                   'timezone': now().tzinfo | string,
@@ -1461,14 +1451,14 @@ actions:
                     Pre-class refresh failed because last_reported did not advance or
                     the calendar was unavailable; affected reminders fail closed.
                 continue_on_error: true
-          - alias: 指定時間有重新同步時，重新查詢最新 coordinator 資料
+          - alias: 只重新查詢已成功同步的行事曆
             if:
               - condition: template
-                value_template: "{{ refresh_calendars | count > 0 }}"
+                value_template: "{{ refresh_successful_calendars | count > 0 }}"
             then:
               - action: calendar.get_events
                 target:
-                  entity_id: "{{ available_calendars }}"
+                  entity_id: "{{ refresh_successful_calendars }}"
                 data:
                   start_date_time: "{{ as_local(as_datetime(check_minute | float(0))) }}"
                   end_date_time: >-
@@ -1478,30 +1468,27 @@ actions:
                 continue_on_error: true
           - variables:
               working_events: >-
-                {% if refreshed_agenda is defined %}
-                  {% set agenda = refreshed_agenda %}
-                {% elif refresh_calendars | count > 0 %}
-                  {% set agenda = {} %}
-                {% else %}
-                  {% set agenda = heartbeat_agenda | default({}) %}
-                {% endif %}
                 {% set ns = namespace(items=[]) %}
                 {% for original in cached_events %}
-                  {% set refresh_ok = original.calendar not in refresh_calendars
-                    or original.calendar in refresh_successful_calendars %}
-                  {% for event in agenda.get(original.calendar, {}).get('events', []) if refresh_ok %}
-                    {% set raw_start = event.get('start', '') | string %}
-                    {# 若官方未提供 UID，使用完整 fallback identity。 #}
-                    {% set uid = event.get('uid', '') | string %}
-                    {% set fallback_match = not original.uid and not uid
-                      and raw_start == original.start_raw
-                      and (event.get('end', '') | string) == original.end_raw
-                      and (event.get('summary', '') | string) == original.summary %}
-                    {% if (original.uid and uid == original.uid and raw_start == original.start_raw)
-                          or fallback_match %}
-                      {% set ns.items = ns.items + [original] %}
-                    {% endif %}
-                  {% endfor %}
+                  {% if original.calendar not in refresh_calendars %}
+                    {% set ns.items = ns.items + [original] %}
+                  {% elif original.calendar in refresh_successful_calendars and refreshed_agenda is mapping %}
+                    {# 需要刷新的行事曆必須在重查結果中確認，不能退回舊快取。 #}
+                    {% set result = refreshed_agenda.get(original.calendar) %}
+                    {% set events = result.get('events') if result is mapping else none %}
+                    {% for event in (events if events is iterable else []) if event is mapping %}
+                      {% set raw_start = event.get('start', '') | string %}
+                      {% set uid = event.get('uid', '') | string %}
+                      {% set fallback_match = not original.uid and not uid
+                        and raw_start == original.start_raw
+                        and (event.get('end', '') | string) == original.end_raw
+                        and (event.get('summary', '') | string) == original.summary %}
+                      {% if (original.uid and uid == original.uid and raw_start == original.start_raw)
+                            or fallback_match %}
+                        {% set ns.items = ns.items + [original] %}
+                      {% endif %}
+                    {% endfor %}
+                  {% endif %}
                 {% endfor %}
                 {{ ns.items | unique(attribute='identity') | list }}
               reminder_candidates: >-
@@ -1597,7 +1584,7 @@ actions:
                           else repeat.item.summary)
                         if diagnostic_privacy == 'detailed' else base -}}
                 - *emit_diagnostic
-          - alias: 每段實際提醒前逐一最後更新；同一行事曆在本 heartbeat 去重
+          - alias: 播放前獨立做最後確認，每個目標行事曆更新一次
             repeat:
               for_each: "{{ verify_calendars }}"
               sequence:

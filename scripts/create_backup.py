@@ -11,14 +11,23 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 BACKUP_DIR = ROOT / "BACKUP"
 KEEP_LATEST = 10
-EXCLUDED_DIRS = {
+EXCLUDED_NAMES = {
     ".git",
-    "BACKUP",
+    "backup",
     ".venv",
     "venv",
     "__pycache__",
     ".pytest_cache",
+    ".storage",
+    ".ssh",
+    ".netrc",
+    "secrets.yaml",
+    "secrets.yml",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
 }
+EXCLUDED_SUFFIXES = (".pyc", ".tmp", ".pem", ".key", ".p12", ".pfx", ".ics")
 
 
 def git(*args: str) -> str:
@@ -34,14 +43,23 @@ def git(*args: str) -> str:
     return completed.stdout.strip()
 
 
-def source_files():
-    for path in sorted(ROOT.rglob("*")):
-        relative = path.relative_to(ROOT)
-        if not path.is_file() or any(part in EXCLUDED_DIRS for part in relative.parts):
+def is_link(path: Path) -> bool:
+    # ROOT is canonical. On Python 3.11, is_symlink() alone misses Windows junctions.
+    return path.is_symlink() or path.resolve() != path
+
+
+def source_files(directory: Path | None = None):
+    for path in sorted((directory or ROOT).iterdir()):
+        name = path.name.casefold()
+        if name in EXCLUDED_NAMES or name.startswith(".env") or name.endswith(EXCLUDED_SUFFIXES):
             continue
-        if path.suffix.lower() == ".pyc" or path.name.endswith(".tmp"):
+        # Skip links before descent, including aliases of excluded files inside ROOT.
+        if is_link(path):
             continue
-        yield path, relative
+        if path.is_dir():
+            yield from source_files(path)
+        elif path.is_file():
+            yield path, path.relative_to(ROOT)
 
 
 def create_backup() -> Path:
@@ -54,6 +72,8 @@ def create_backup() -> Path:
     # same second while retaining a human-readable local timestamp.
     stamp = timestamp.strftime("%Y%m%d_%H%M%S_%f")
     filename = f"{repository}_{stamp}_{head[:7]}.zip"
+    if is_link(BACKUP_DIR):
+        raise RuntimeError("Refusing to write or rotate backups through a linked BACKUP directory")
     BACKUP_DIR.mkdir(parents=True, exist_ok=True)
     destination = BACKUP_DIR / filename
     temporary = BACKUP_DIR / f".{filename}.tmp"

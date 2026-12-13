@@ -46,6 +46,7 @@ AmazingTalker 若不能建立任意暫時課程，可使用受控私人測試 Ca
 - [ ] 選 3 個早晨開場語句時，每次實際播報只純 random 一個，連續相同視為正常。
 - [ ] 同一次早晨 playback 的所有學員共用一個 opening。
 - [ ] 有課時只播放一次合併訊息；同一學員多堂與多位同時課程全部念出。
+- [ ] 同一行事曆加入兩次並指定不同播報名稱，早晨摘要和課前提醒都只使用第一筆，每堂課只念一次。
 - [ ] 全天事件未念出。
 - [ ] `08:00`、`13:30`、`20:00` 是「早上8點」、「下午1點30分」、「晚上8點」。
 - [ ] 完全無課時不改音量、不播放。
@@ -73,12 +74,13 @@ AmazingTalker 若不能建立任意暫時課程，可使用受控私人測試 Ca
 3. 另把課程改到較晚，確認舊時間不播、新時間依新資料計算。
 4. 模擬 ICS 無法連線或 calendar unavailable，確認 fail-closed 跳過而非用舊快取。
 5. 若改到更早且已錯過提醒點，只記錄限制，不期待補發。
+6. 讓甲行事曆到達課前刷新點，乙行事曆同時到達提醒點。模擬甲的重查失敗，確認乙仍能通過最後確認並播報。
 
 ## Automation trace
 
 - [ ] 每次 trace 的 `check_time` 固定。
 - [ ] 普通 heartbeat 只有 `calendar.get_events`，沒有無條件 `update_entity`。
-- [ ] 刷新 target 去重；成功時看到 `last_reported` 前後變化。
+- [ ] 定期更新、課前重新同步、最後確認各自去重。同一行事曆在每個階段最多更新一次，課前重新同步和最後確認成功時可看到 `last_reported` 前進。
 - [ ] 失敗時看到條件與提醒跳過，並檢查 system log warning。
 - [ ] 無課/無播放器在改音量前安全結束。
 - [ ] 分享 trace 前遮蔽私人資料。
@@ -91,6 +93,7 @@ AmazingTalker 若不能建立任意暫時課程，可使用受控私人測試 Ca
 - [ ] Normal 模式只在 scheduled refresh、morning flow、refresh、candidate、verification 或 playback 等有意義流程寫入。
 - [ ] Debug 模式在 query horizon 內有 cached event 時增加 query/count/state details。
 - [ ] Normal 與 Debug 都不為完全空白 heartbeat 寫入 `AUTOMATION_START`、`HEARTBEAT_ACTIONABLE` 或 `CALENDAR_QUERY_RESULT`。
+- [ ] 分別測試課前刷新、快取查詢失敗、Debug 查到課程，以及定期更新與提醒同分鐘發生。每個有上述活動的 `run_id` 都只有一筆 `AUTOMATION_START`。
 - [ ] 同次 execution 的所有 JSON lines 使用完全相同 `run_id`。
 - [ ] 每行都有 `timestamp`、`version`、`run_id`、`trigger`、`level`、`event` 與 `result`。
 - [ ] Calendar refresh 的 `completed` 只在 `last_reported` 前進時出現；未前進為 `failed`。

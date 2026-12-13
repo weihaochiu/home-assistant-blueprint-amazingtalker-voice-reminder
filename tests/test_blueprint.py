@@ -1,9 +1,8 @@
-"""Static and reference-logic tests for the Home Assistant Blueprint."""
+"""Render the Home Assistant Blueprint with synthetic calendar and player data."""
 
 from __future__ import annotations
 
-import calendar
-from collections import defaultdict
+from ast import literal_eval
 from datetime import datetime, timedelta, timezone
 import importlib
 import json
@@ -11,13 +10,14 @@ from pathlib import Path
 import re
 from urllib.parse import parse_qs, quote_plus, urlparse
 
-from jinja2 import Environment
-from jinja2.nativetypes import NativeEnvironment
+from jinja2 import Environment, StrictUndefined
+from jinja2.sandbox import ImmutableSandboxedEnvironment
 import pytest
 import yaml
 
 
 ROOT = Path(__file__).resolve().parents[1]
+CHECK_TIME = datetime.fromisoformat("2026-08-18T19:30:00+08:00")
 BLUEPRINT_PATH = (
     ROOT
     / "blueprints"
@@ -117,23 +117,15 @@ def walk(value):
             yield from walk(item)
 
 
-def find_variable_template(value, name: str) -> str:
-    if isinstance(value, dict):
-        variables = value.get("variables")
-        if isinstance(variables, dict) and name in variables:
-            return variables[name]
-        for item in value.values():
-            try:
-                return find_variable_template(item, name)
-            except KeyError:
-                pass
-    elif isinstance(value, list):
-        for item in value:
-            try:
-                return find_variable_template(item, name)
-            except KeyError:
-                pass
+def find_variable_block(value, name: str) -> dict:
+    for item in walk(value):
+        if isinstance(item, dict) and name in item.get("variables", {}):
+            return item["variables"]
     raise KeyError(name)
+
+
+def find_variable_template(value, name: str) -> str:
+    return find_variable_block(value, name)[name]
 
 
 def find_top_action(blueprint: dict, alias: str) -> dict:
@@ -141,32 +133,112 @@ def find_top_action(blueprint: dict, alias: str) -> dict:
 
 
 def find_variables_for_event(value, event: str) -> dict:
-    if isinstance(value, dict):
-        variables = value.get("variables")
-        if isinstance(variables, dict) and variables.get("diagnostic_event") == event:
-            return variables
-        for item in value.values():
-            try:
-                return find_variables_for_event(item, event)
-            except KeyError:
-                pass
-    elif isinstance(value, list):
-        for item in value:
-            try:
-                return find_variables_for_event(item, event)
-            except KeyError:
-                pass
+    for item in walk(value):
+        if isinstance(item, dict) and item.get("variables", {}).get("diagnostic_event") == event:
+            return item["variables"]
     raise KeyError(event)
 
 
+def trigger_sequence(blueprint: dict, trigger: str) -> list:
+    branches = next(step["choose"] for step in blueprint["actions"] if "choose" in step)
+    return next(
+        branch["sequence"] for branch in branches
+        if any(c.get("id") == trigger for c in branch["conditions"])
+    )
+
+
 def render_native(template: str, context: dict | None = None, chooser=None):
-    environment = NativeEnvironment(autoescape=False)
+    context = context or {}
+    environment = ImmutableSandboxedEnvironment(undefined=StrictUndefined)
     environment.filters["regex_search"] = lambda value, pattern: bool(
         re.search(pattern, str(value))
     )
+    environment.tests["is_state"] = lambda entity, state: context["states"](entity) == state
     if chooser is not None:
         environment.filters["random"] = chooser
-    return environment.from_string(template).render(context or {})
+    # Home Assistant strips whitespace before parsing lists, mappings and scalars.
+    rendered = environment.from_string(template).render(context).strip()
+    try:
+        value = literal_eval(rendered)
+    except (ValueError, SyntaxError):
+        return rendered
+    return rendered if isinstance(value, str) else value
+
+
+def render_variables(variables: dict, context: dict, *, inputs=None, chooser=None) -> None:
+    """Apply each assignment in YAML order, like ScriptVariables.async_simple_render."""
+    for name, value in variables.items():
+        if isinstance(value, InputRef):
+            value = inputs[value]
+        elif isinstance(value, str) and ("{{" in value or "{%" in value):
+            value = render_native(value, context, chooser)
+        context[name] = value
+
+
+class CalendarStates(dict):
+    """Allow both states(entity) and states[entity].last_reported in templates."""
+
+    def __call__(self, entity):
+        return self.get(entity, {}).get("state", "unknown")
+
+
+def lesson(minutes=30, **fields) -> dict:
+    start = CHECK_TIME + timedelta(minutes=minutes)
+    return {
+        "start": start.isoformat(),
+        "end": (start + timedelta(minutes=50)).isoformat(),
+        "summary": "Lesson",
+        **fields,
+    }
+
+
+def render_calendar_query(
+    blueprint: dict,
+    agenda: dict | None,
+    *,
+    trigger="heartbeat",
+    chooser=None,
+    moment=CHECK_TIME,
+    **overrides,
+) -> dict:
+    """Render the Blueprint inputs and query variables with a simulated service response."""
+    calendars = agenda or {}
+    inputs = {
+        name: spec["default"]
+        for name, spec in flatten_inputs(blueprint["blueprint"]["input"]).items()
+        if "default" in spec
+    }
+    inputs.update(
+        learners=[{"calendar_entity": entity} for entity in calendars],
+        media_players=["media_player.test"],
+        tts_entity="tts.example",
+    )
+    inputs.update(overrides)
+    context = {
+        "trigger": {"id": trigger},
+        "now": lambda: moment,
+        "as_timestamp": datetime.timestamp,
+        "as_datetime": lambda value: (
+            datetime.fromisoformat(value) if isinstance(value, str)
+            else datetime.fromtimestamp(value, timezone.utc)
+        ),
+        "as_local": lambda value: value.astimezone(moment.tzinfo),
+        "timedelta": timedelta,
+        "state_attr": lambda entity, attr: calendars.get(entity, {}).get(attr),
+    }
+    render_variables(blueprint["variables"], context, inputs=inputs)
+    context["states"] = CalendarStates({
+        entity: {"state": calendars.get(entity, {}).get("state", "off"), "last_reported": moment}
+        for entity in context["calendar_entities"]
+    })
+    sequence = trigger_sequence(blueprint, trigger)
+    render_variables(find_variable_block(sequence, "available_calendars"), context)
+    query = next(step for step in sequence if step.get("action") == "calendar.get_events")
+    if agenda is not None:
+        context[query["response_variable"]] = agenda
+    result = "morning_event_count" if trigger == "morning_summary" else "cached_events"
+    render_variables(find_variable_block(sequence, result), context, chooser=chooser)
+    return context
 
 
 def render_global_phrase_variables(blueprint: dict, **inputs) -> dict:
@@ -189,34 +261,22 @@ def render_actual_morning_message(
     *,
     chooser=None,
 ) -> str:
-    context = render_global_phrase_variables(
+    context = render_calendar_query(
         blueprint,
-        morning_intro_styles_input=selected_styles,
-        pre_class_message_styles_input=["preclass_standard"],
+        {"calendar.test": {"events": events}},
+        trigger="morning_summary",
+        learners=[{"calendar_entity": "calendar.test", "spoken_name": "Grace"}],
+        morning_intro_styles=selected_styles,
+        chooser=chooser,
     )
-    context.update(
-        morning_agenda={"calendar.test": {"events": events}},
-        learners_input=[
-            {"calendar_entity": "calendar.test", "spoken_name": "Grace"}
-        ],
-        state_attr=lambda _entity, _attribute: None,
-        as_datetime=datetime.fromisoformat,
-        as_local=lambda value: value,
-    )
-    selected = chooser or (lambda values: values[0])
-    rendered = render_native(
-        find_variable_template(blueprint["actions"], "morning_message"),
-        context,
-        selected,
-    )
-    return str(rendered or "").strip()
+    return context["morning_message"]
 
 
 def render_actual_reminder_message(
     blueprint: dict,
     selected_styles,
     candidates: list[dict],
-    chooser,
+    chooser=None,
 ) -> str:
     context = render_global_phrase_variables(
         blueprint,
@@ -232,19 +292,6 @@ def render_actual_reminder_message(
     return str(rendered or "").strip()
 
 
-def normalize_offsets(values) -> list[int]:
-    normalized = set()
-    for item in values:
-        raw = item.get("minutes_before", 0) if isinstance(item, dict) else item
-        try:
-            value = int(raw)
-        except (TypeError, ValueError):
-            continue
-        if value > 0:
-            normalized.add(value)
-    return sorted(normalized, reverse=True)
-
-
 WEEKDAYS = [
     "monday",
     "tuesday",
@@ -254,190 +301,6 @@ WEEKDAYS = [
     "saturday",
     "sunday",
 ]
-
-
-def _as_list(value) -> list:
-    if isinstance(value, (str, int, float)):
-        return [value]
-    if isinstance(value, list):
-        return value
-    return []
-
-
-def normalize_schedule(schedule) -> dict:
-    modes = {
-        "每天": "daily",
-        "每週": "weekly",
-        "每月": "monthly",
-    }
-    if isinstance(schedule, dict):
-        active_choice = str(schedule.get("active_choice", "")).strip()
-        selected = schedule.get(active_choice, {})
-        config = (
-            selected
-            if active_choice in modes and isinstance(selected, dict)
-            else {}
-        )
-        mode = modes.get(active_choice, "")
-    else:
-        mode = ""
-        config = {}
-
-    weekdays = []
-    for item in _as_list(config.get("update_weekdays", [])):
-        value = str(item).strip().lower()
-        if value in WEEKDAYS and value not in weekdays:
-            weekdays.append(value)
-
-    month_days = set()
-    for item in _as_list(config.get("update_month_days", [])):
-        try:
-            value = int(item)
-        except (TypeError, ValueError):
-            continue
-        if 1 <= value <= 31:
-            month_days.add(value)
-
-    return {
-        "mode": mode,
-        "time": str(config.get("update_time", "")).strip(),
-        "weekdays": weekdays,
-        "month_days": sorted(month_days),
-    }
-
-
-def effective_month_days(moment: datetime, selected_days: list[int]) -> list[int]:
-    last_day = calendar.monthrange(moment.year, moment.month)[1]
-    return sorted({min(day, last_day) for day in selected_days if 1 <= day <= 31})
-
-
-def scheduled_update_due(
-    moment: datetime,
-    schedule,
-    *,
-    enabled: bool = True,
-) -> bool:
-    if not enabled:
-        return False
-    normalized = normalize_schedule(schedule)
-    if moment.strftime("%H:%M") != normalized["time"][:5]:
-        return False
-    if normalized["mode"] == "daily":
-        return True
-    if normalized["mode"] == "weekly":
-        return WEEKDAYS[moment.weekday()] in normalized["weekdays"]
-    if normalized["mode"] == "monthly":
-        return moment.day in effective_month_days(moment, normalized["month_days"])
-    return False
-
-
-def spoken_time(moment: datetime) -> str:
-    hour = moment.hour
-    minute = moment.minute
-    if hour == 0:
-        period, spoken_hour = "凌晨", 12
-    elif hour < 6:
-        period, spoken_hour = "凌晨", hour
-    elif hour < 12:
-        period, spoken_hour = "早上", hour
-    elif hour == 12:
-        period, spoken_hour = "中午", 12
-    elif hour < 18:
-        period, spoken_hour = "下午", hour - 12
-    else:
-        period, spoken_hour = "晚上", hour - 12
-    suffix = f"{minute}分" if minute else ""
-    return f"{period}{spoken_hour}點{suffix}"
-
-
-def is_timed_event(event: dict) -> bool:
-    raw = str(event.get("start", ""))
-    return "T" in raw or " " in raw
-
-
-def event_identity(entity: str, event: dict) -> str:
-    uid = str(event.get("uid") or "")
-    if uid:
-        return "|".join([entity, "uid", uid, str(event.get("start", ""))])
-    return "|".join(
-        [
-            entity,
-            str(event.get("start", "")),
-            str(event.get("end", "")),
-            str(event.get("summary", "")),
-        ]
-    )
-
-
-def still_exists(entity: str, original: dict, fresh_events: list[dict]) -> bool:
-    original_uid = str(original.get("uid") or "")
-    for fresh in fresh_events:
-        fresh_uid = str(fresh.get("uid") or "")
-        same_start = str(fresh.get("start")) == str(original.get("start"))
-        if original_uid and fresh_uid == original_uid and same_start:
-            return True
-        if not original_uid and not fresh_uid:
-            if event_identity(entity, fresh) == event_identity(entity, original):
-                return True
-    return False
-
-
-def format_names(names: list[str]) -> str:
-    if len(names) == 1:
-        return names[0]
-    return "、".join(names[:-1]) + " 和 " + names[-1]
-
-
-def reminder_message(
-    candidates: list[dict], style: str = "preclass_standard"
-) -> str:
-    grouped: dict[int, list[str]] = defaultdict(list)
-    seen_keys = set()
-    for candidate in candidates:
-        key = (candidate["identity"], candidate["remaining"])
-        if key in seen_keys:
-            continue
-        seen_keys.add(key)
-        names = grouped[candidate["remaining"]]
-        if candidate["learner"] not in names:
-            names.append(candidate["learner"])
-    sentences = []
-    for offset in sorted(grouped, reverse=True):
-        names = grouped[offset]
-        sentences.append(
-            PRECLASS_PHRASES[style].format(
-                names=format_names(names), minutes=offset
-            )
-        )
-    return "".join(sentences)
-
-
-def player_plan(
-    players: list[str],
-    player_states: dict[str, str],
-    volume_levels: dict[str, float | None],
-    restore_volume: bool,
-    resume_media: bool,
-) -> dict:
-    """Model the Blueprint's availability, snapshot, restore, and announce decisions."""
-    snapshots = []
-    for player in players:
-        if player_states.get(player, "unknown") in {"unknown", "unavailable"}:
-            continue
-        snapshots.append(
-            {
-                "entity_id": player,
-                "volume": volume_levels.get(player) if restore_volume else None,
-            }
-        )
-    restore_targets = [
-        item for item in snapshots if restore_volume and isinstance(item["volume"], (int, float))
-    ]
-    return {
-        "play_targets": [item["entity_id"] for item in snapshots],
-        "restore_targets": restore_targets,
-        "announce": resume_media,
-    }
 
 
 def test_yaml_loads_and_metadata_is_correct(blueprint: dict) -> None:
@@ -783,33 +646,55 @@ def test_diagnostic_templates_never_serialize_urls_or_credentials(blueprint: dic
         assert forbidden not in combined
 
 
-def test_empty_heartbeat_emits_no_diagnostic_event_even_in_debug(blueprint: dict) -> None:
-    choose_action = next(action for action in blueprint["actions"] if "choose" in action)
-    heartbeat_sequence = choose_action["choose"][1]["sequence"]
-    header = find_variables_for_event(heartbeat_sequence, "AUTOMATION_START")
-    query_result = find_variables_for_event(heartbeat_sequence, "CALENDAR_QUERY_RESULT")
-    empty = {
-        "refresh_calendars": [],
-        "cached_events": [],
-        "diagnostic_level": "debug",
-        "heartbeat_agenda": {},
-        "heartbeat_query_failed": False,
-    }
-    assert render_native(header["diagnostic_emit"], empty) is False
-    assert render_native(query_result["diagnostic_emit"], empty) is False
+@pytest.mark.parametrize(
+    ("level", "minutes", "scheduled", "expected"),
+    [
+        ("normal", [], False, []),
+        ("debug", [], False, []),
+        ("normal", None, False, ["query"]),
+        ("normal", [45], False, []),
+        ("debug", [45], False, ["query"]),
+        ("normal", [60], False, ["query"]),
+        ("normal", [30], False, ["candidates"]),
+        ("debug", [30], False, ["query"]),
+        ("normal", [60, 30], False, ["query"]),
+        ("normal", [60, 30], True, ["schedule"]),
+    ],
+)
+def test_heartbeat_headers_in_assignment_order(
+    blueprint: dict, level: str, minutes, scheduled: bool, expected: list[str]
+) -> None:
+    agenda = None if minutes is None else {"calendar.test": {"events": [lesson(m) for m in minutes]}}
+    context = render_calendar_query(
+        blueprint, agenda, learners=[{"calendar_entity": "calendar.test"}],
+        diagnostic_log_level=level, enable_diagnostic_logging=True,
+    )
+    actions = blueprint["actions"]
+    heartbeat = trigger_sequence(blueprint, "heartbeat")
+    query_header, candidate_header = [
+        step["variables"] for step in heartbeat
+        if step.get("variables", {}).get("diagnostic_event") == "AUTOMATION_START"
+    ]
+    emitter = actions[0]["if"][0]["value_template"]
+    emitted = []
 
-    actionable = {**empty, "cached_events": [{"calendar": "calendar.example"}]}
-    assert render_native(header["diagnostic_emit"], actionable) is True
-    assert render_native(query_result["diagnostic_emit"], actionable) is True
+    def check_header(stage: str, variables: dict) -> None:
+        render_variables(variables, context)
+        if render_native(emitter, context):
+            emitted.append(stage)
 
-    failed = {**empty, "heartbeat_query_failed": True}
-    assert render_native(query_result["diagnostic_emit"], failed) is True
+    if scheduled:
+        schedule = find_top_action(blueprint, "符合排程時定期強制更新")
+        check_header("schedule", find_variables_for_event(schedule, "AUTOMATION_START"))
+    check_header("query", query_header)
+    render_variables(find_variables_for_event(heartbeat, "CALENDAR_QUERY_RESULT"), context)
+    expect_query_log = minutes is None or (bool(minutes) and level == "debug")
+    assert render_native(emitter, context) is expect_query_log
 
-    scheduled_already_started = {
-        **actionable,
-        "diagnostic_header_emitted": True,
-    }
-    assert render_native(header["diagnostic_emit"], scheduled_already_started) is False
+    context.update(refresh_successful_calendars=context["refresh_calendars"], refreshed_agenda=agenda)
+    render_variables(find_variable_block(heartbeat, "working_events"), context)
+    check_header("candidates", candidate_header)
+    assert emitted == expected
 
 
 def test_all_system_log_actions_use_one_logger_and_nonblocking_warnings(
@@ -1026,40 +911,42 @@ def test_cross_action_values_use_serializable_primitives(blueprint_text: str) ->
         ([{"minutes_before": "bad"}, {}, None], []),
     ],
 )
-def test_reminder_offset_normalization(values, expected) -> None:
-    assert normalize_offsets(values) == expected
+def test_reminder_offset_normalization(blueprint: dict, values, expected) -> None:
+    template = blueprint["variables"]["normalized_offsets"]
+    assert render_native(template, {"reminder_offsets_input": values}) == expected
 
 
 def choose_schedule(choice: str, **values) -> dict:
     return {"active_choice": choice, choice: values}
 
 
-def render_blueprint_schedule(blueprint: dict, schedule, moment: datetime) -> tuple[dict, bool]:
-    environment = NativeEnvironment(autoescape=False)
-    environment.globals.update(
-        as_datetime=lambda value: datetime.fromtimestamp(float(value), timezone.utc),
-        as_local=lambda value: value,
-        timedelta=timedelta,
-    )
+def render_blueprint_schedule(
+    blueprint: dict, schedule, moment: datetime, *, enabled=True
+) -> tuple[dict, bool]:
     context = {
+        "as_datetime": lambda value: datetime.fromtimestamp(value, timezone.utc),
+        "as_local": lambda value: value,
+        "timedelta": timedelta,
         "update_frequency_input": schedule,
+        "enable_scheduled_update_input": enabled,
         "check_time": moment.replace(tzinfo=timezone.utc).timestamp(),
     }
-    variables = blueprint["variables"]
-    for name in (
-        "schedule_mode",
-        "schedule_config",
-        "schedule_time",
-        "schedule_weekdays",
-        "schedule_month_days",
-        "scheduled_update_due",
-    ):
-        context[name] = environment.from_string(variables[name]).render(context)
+    variables = {
+        name: value for name, value in blueprint["variables"].items()
+        if name.startswith("schedule_") or name == "scheduled_update_due"
+    }
+    render_variables(variables, context)
     scheduled = find_top_action(blueprint, "符合排程時定期強制更新")
-    due_template = scheduled["if"][2]["value_template"]
-    due = environment.from_string(due_template).render(context)
-    assert isinstance(due, bool), f"scheduled due template must render a native bool, got {due!r}"
-    return context, due
+    checks = [
+        render_native(condition["value_template"], context)
+        for condition in scheduled["if"] if condition["condition"] == "template"
+    ]
+    assert checks and all(isinstance(check, bool) for check in checks)
+    return context, all(checks)
+
+
+def scheduled_update_due(blueprint: dict, moment: datetime, schedule) -> bool:
+    return render_blueprint_schedule(blueprint, schedule, moment)[1]
 
 
 def test_actual_blueprint_schedule_templates_normalize_and_render(blueprint: dict) -> None:
@@ -1093,19 +980,19 @@ def test_actual_blueprint_schedule_templates_normalize_and_render(blueprint: dic
     assert not due
 
 
-def test_daily_schedule_matches_exact_minute_once() -> None:
+def test_daily_schedule_matches_exact_minute_once(blueprint: dict) -> None:
     schedule = choose_schedule("每天", update_time="07:00:00")
-    assert scheduled_update_due(datetime(2026, 8, 17, 7, 0, 0), schedule)
-    assert scheduled_update_due(datetime(2026, 8, 17, 7, 0, 59), schedule)
-    assert not scheduled_update_due(datetime(2026, 8, 17, 7, 1), schedule)
+    assert scheduled_update_due(blueprint, datetime(2026, 8, 17, 7, 0, 0), schedule)
+    assert scheduled_update_due(blueprint, datetime(2026, 8, 17, 7, 0, 59), schedule)
+    assert not scheduled_update_due(blueprint, datetime(2026, 8, 17, 7, 1), schedule)
 
 
-def test_weekly_single_and_multiple_schedule() -> None:
+def test_weekly_single_and_multiple_schedule(blueprint: dict) -> None:
     single = choose_schedule(
         "每週", update_time="07:00:00", update_weekdays=["monday"]
     )
-    assert scheduled_update_due(datetime(2026, 8, 17, 7, 0), single)
-    assert not scheduled_update_due(datetime(2026, 8, 18, 7, 0), single)
+    assert scheduled_update_due(blueprint, datetime(2026, 8, 17, 7, 0), single)
+    assert not scheduled_update_due(blueprint, datetime(2026, 8, 18, 7, 0), single)
 
     multiple = choose_schedule(
         "每週",
@@ -1114,39 +1001,39 @@ def test_weekly_single_and_multiple_schedule() -> None:
     )
     expected = [True, False, True, False, True]
     actual = [
-        scheduled_update_due(datetime(2026, 8, 17 + offset, 7, 0), multiple)
+        scheduled_update_due(blueprint, datetime(2026, 8, 17 + offset, 7, 0), multiple)
         for offset in range(5)
     ]
     assert actual == expected
 
 
-def test_weekly_all_days_and_empty_selection() -> None:
+def test_weekly_all_days_and_empty_selection(blueprint: dict) -> None:
     all_days = choose_schedule(
         "每週", update_time="07:00:00", update_weekdays=WEEKDAYS
     )
     assert all(
-        scheduled_update_due(datetime(2026, 8, 17 + offset, 7, 0), all_days)
+        scheduled_update_due(blueprint, datetime(2026, 8, 17 + offset, 7, 0), all_days)
         for offset in range(7)
     )
     empty = choose_schedule("每週", update_time="07:00:00", update_weekdays=[])
-    assert not scheduled_update_due(datetime(2026, 8, 17, 7, 0), empty)
+    assert not scheduled_update_due(blueprint, datetime(2026, 8, 17, 7, 0), empty)
 
 
-def test_monthly_single_and_multiple_schedule() -> None:
+def test_monthly_single_and_multiple_schedule(blueprint: dict) -> None:
     single = choose_schedule(
         "每月", update_time="07:00:00", update_month_days=["1"]
     )
-    assert scheduled_update_due(datetime(2026, 8, 1, 7, 0), single)
-    assert not scheduled_update_due(datetime(2026, 8, 2, 7, 0), single)
+    assert scheduled_update_due(blueprint, datetime(2026, 8, 1, 7, 0), single)
+    assert not scheduled_update_due(blueprint, datetime(2026, 8, 2, 7, 0), single)
 
     multiple = choose_schedule(
         "每月", update_time="07:00:00", update_month_days=["1", "15", "30"]
     )
     assert all(
-        scheduled_update_due(datetime(2026, 8, day, 7, 0), multiple)
+        scheduled_update_due(blueprint, datetime(2026, 8, day, 7, 0), multiple)
         for day in (1, 15, 30)
     )
-    assert not scheduled_update_due(datetime(2026, 8, 29, 7, 0), multiple)
+    assert not scheduled_update_due(blueprint, datetime(2026, 8, 29, 7, 0), multiple)
 
 
 @pytest.mark.parametrize(
@@ -1159,48 +1046,39 @@ def test_monthly_single_and_multiple_schedule() -> None:
         (datetime(2026, 8, 30, 7, 0), False),
     ],
 )
-def test_monthly_last_day_fallback(moment, expected) -> None:
+def test_monthly_last_day_fallback(blueprint: dict, moment, expected) -> None:
     schedule = choose_schedule(
         "每月", update_time="07:00:00", update_month_days=["31"]
     )
-    assert scheduled_update_due(moment, schedule) is expected
+    assert scheduled_update_due(blueprint, moment, schedule) is expected
 
 
-def test_multiple_month_end_fallback_is_unique_and_runs_once() -> None:
-    february = datetime(2026, 2, 28, 7, 0)
-    mixed = choose_schedule(
-        "每月",
-        update_time="07:00:00",
-        update_month_days=["1", "15", "30", "31"],
-    )
-    normalized = normalize_schedule(mixed)
-    assert effective_month_days(february, normalized["month_days"]) == [1, 15, 28]
-
-    schedule = choose_schedule(
-        "每月",
-        update_time="07:00:00",
-        update_month_days=["28", "29", "30", "31"],
-    )
-    normalized = normalize_schedule(schedule)
-    assert effective_month_days(february, normalized["month_days"]) == [28]
-    assert scheduled_update_due(february, schedule)
+def test_multiple_month_end_fallback_is_unique_and_runs_once(blueprint: dict) -> None:
+    for days, expected in [
+        (["1", "15", "30", "31"], [1, 15, 28]),
+        (["28", "29", "30", "31"], [28]),
+    ]:
+        schedule = choose_schedule("每月", update_time="07:00:00", update_month_days=days)
+        assert [
+            day for day in range(1, 29)
+            if scheduled_update_due(blueprint, datetime(2026, 2, day, 7, 0), schedule)
+        ] == expected
 
 
-def test_monthly_empty_selection_and_invalid_types_fail_safe() -> None:
-    empty = choose_schedule("每月", update_time="07:00:00", update_month_days=[])
-    assert not scheduled_update_due(datetime(2026, 8, 1, 7, 0), empty)
-    invalid = choose_schedule(
-        "每月", update_time="07:00:00", update_month_days=[None, "bad", 0, 32]
-    )
-    assert normalize_schedule(invalid)["month_days"] == []
-    assert not scheduled_update_due(datetime(2026, 8, 1, 7, 0), invalid)
+def test_monthly_empty_selection_and_invalid_types_fail_safe(blueprint: dict) -> None:
+    for days in ([], [None, "bad", 0, 32]):
+        schedule = choose_schedule("每月", update_time="07:00:00", update_month_days=days)
+        context, due = render_blueprint_schedule(blueprint, schedule, datetime(2026, 8, 1, 7, 0))
+        assert context["schedule_month_days"] == []
+        assert not due
 
 
-def test_disabled_schedule_never_runs_but_does_not_gate_reminders() -> None:
+def test_disabled_schedule_skips_the_scheduled_update(blueprint: dict) -> None:
     schedule = choose_schedule("每天", update_time="07:00:00")
-    assert not scheduled_update_due(
-        datetime(2026, 8, 17, 7, 0), schedule, enabled=False
+    context, due = render_blueprint_schedule(
+        blueprint, schedule, datetime(2026, 8, 17, 7, 0), enabled=False
     )
+    assert context["scheduled_update_due"] and not due
 
 
 @pytest.mark.parametrize(
@@ -1214,20 +1092,6 @@ def test_disabled_schedule_never_runs_but_does_not_gate_reminders() -> None:
         {"active_choice": "未知", "未知": {"update_time": "07:00:00"}},
         {"active_choice": "每週", "每週": "malformed"},
         {"active_choice": "每月", "每月": None},
-    ],
-)
-def test_non_mapping_unknown_and_malformed_schedules_fail_safe(schedule) -> None:
-    normalized = normalize_schedule(schedule)
-    assert normalized["mode"] == "" or normalized["time"] == ""
-    assert not scheduled_update_due(datetime(2026, 8, 17, 7, 0), schedule)
-
-
-@pytest.mark.parametrize(
-    "schedule",
-    [
-        "weekly",
-        {"active_choice": "未知", "未知": {"update_time": "07:00:00"}},
-        {"active_choice": "每週", "每週": "malformed"},
     ],
 )
 def test_actual_blueprint_schedule_templates_fail_safe(
@@ -1319,8 +1183,10 @@ def test_legacy_warning_is_rate_limited_and_nonblocking(
         (21, 30, "晚上9點30分"),
     ],
 )
-def test_natural_traditional_chinese_time(hour, minute, expected) -> None:
-    assert spoken_time(datetime(2026, 8, 18, hour, minute)) == expected
+def test_natural_traditional_chinese_time(blueprint: dict, hour, minute, expected) -> None:
+    start = datetime(2026, 8, 18, hour, minute, tzinfo=timezone(timedelta(hours=8)))
+    message = render_actual_morning_message(blueprint, ["morning_standard"], [{"start": start.isoformat()}])
+    assert message.endswith(f"的課程時間是{expected}。")
 
 
 @pytest.mark.parametrize(
@@ -1485,7 +1351,7 @@ def test_same_preclass_style_is_used_for_every_offset_in_one_playback(
     )
 
 
-def test_multi_learner_name_formatting_is_shared_across_phrases() -> None:
+def test_multi_learner_name_formatting_is_shared_across_phrases(blueprint: dict) -> None:
     two = [
         {"identity": "u1", "remaining": 30, "learner": "Grace"},
         {"identity": "u2", "remaining": 30, "learner": "Amy"},
@@ -1493,10 +1359,10 @@ def test_multi_learner_name_formatting_is_shared_across_phrases() -> None:
     three = two + [
         {"identity": "u3", "remaining": 30, "learner": "Kevin"}
     ]
-    assert reminder_message(two, "preclass_material") == (
+    assert render_actual_reminder_message(blueprint, ["preclass_material"], two) == (
         "記得準備教材，再過30分鐘，Grace 和 Amy 的 AmazingTalker 課程就要開始了。"
     )
-    assert reminder_message(three, "preclass_coming") == (
+    assert render_actual_reminder_message(blueprint, ["preclass_coming"], three) == (
         "課程提醒，Grace、Amy 和 Kevin 的 AmazingTalker 課程再過30分鐘就要開始了。"
     )
 
@@ -1587,63 +1453,145 @@ def test_morning_no_course_does_not_create_an_opening_or_reach_playback(
     assert no_course_index < playback_index
 
 
-def test_one_two_and_many_calendars_fixture() -> None:
-    fixture = yaml.safe_load((ROOT / "tests" / "fixtures" / "events.yaml").read_text(encoding="utf-8"))
-    calendars = fixture["calendars"]
-    assert len(list(calendars)[:1]) == 1
-    assert len(calendars) == 2
-    calendars["calendar.amazingtalker_student_3"] = {"events": []}
-    assert len(calendars) == 3
+@pytest.fixture
+def agenda() -> dict:
+    fixture = ROOT / "tests" / "fixtures" / "events.yaml"
+    return yaml.safe_load(fixture.read_text(encoding="utf-8"))["calendars"]
 
 
-def test_no_courses_and_all_day_events_are_ignored() -> None:
-    assert reminder_message([]) == ""
-    assert not is_timed_event({"start": "2026-08-18"})
-    assert is_timed_event({"start": "2026-08-18T20:00:00+08:00"})
-
-
-def test_one_learner_multiple_lessons_and_different_times() -> None:
-    candidates = [
-        {"identity": "u1", "remaining": 30, "learner": "Student One"},
-        {"identity": "u2", "remaining": 10, "learner": "Student One"},
+def test_duplicate_calendar_uses_first_entry_in_both_queries(blueprint: dict, agenda: dict) -> None:
+    first, second = agenda
+    learners = [
+        {"calendar_entity": f" {first} ", "spoken_name": "A"},
+        {"calendar_entity": first, "spoken_name": "A"},
+        {"calendar_entity": first, "spoken_name": "Duplicate"},
+        {"calendar_entity": second, "spoken_name": " "},
+        {"calendar_entity": second, "spoken_name": "Ignored"},
     ]
-    message = reminder_message(candidates)
-    assert "30分鐘" in message and "10分鐘" in message
-    assert message.count("Student One") == 2
+    morning = render_calendar_query(blueprint, agenda, trigger="morning_summary", learners=learners)
+    assert morning["calendar_entities"] == [first, second]
+    assert morning["morning_event_count"] == 3
+    assert morning["morning_message"] == (
+        MORNING_PHRASES["morning_standard"]
+        + "A 的課程時間是晚上8點、晚上9點30分。Student Two 的課程時間是晚上8點。"
+    )
+    heartbeat = render_calendar_query(blueprint, agenda, learners=learners)
+    assert [event["learner"] for event in heartbeat["cached_events"]] == ["A", "A", "Student Two"]
 
 
-def test_same_time_learners_are_merged_and_deduplicated() -> None:
-    candidates = [
-        {"identity": "u1", "remaining": 30, "learner": "Student One"},
-        {"identity": "u2", "remaining": 30, "learner": "Student Two"},
-        {"identity": "u2", "remaining": 30, "learner": "Student Two"},
-    ]
-    assert reminder_message(candidates) == (
-        "提醒您，Student One 和 Student Two 的 AmazingTalker 課程將在30分鐘後開始。"
+def test_no_courses_and_all_day_events_are_ignored(blueprint: dict) -> None:
+    agenda = {"calendar.test": {"events": [{"start": "2026-08-18", "end": "2026-08-19"}]}}
+    assert render_calendar_query(blueprint, agenda)["cached_events"] == []
+    morning = render_calendar_query(blueprint, agenda, trigger="morning_summary")
+    assert morning["morning_message"] == ""
+    assert morning["morning_event_count"] == 0
+
+
+def test_offsets_merge_and_duplicate_events_do_not_repeat(blueprint: dict) -> None:
+    agenda = {
+        "calendar.one": {"events": [lesson(10), lesson(), lesson()]},
+        "calendar.two": {"events": [lesson(), lesson()]},
+        "calendar.empty": {"events": []},
+    }
+    context = render_calendar_query(blueprint, agenda, verify_before_each_reminder=False)
+    render_variables(find_variable_block(blueprint, "working_events"), context)
+    assert len(context["reminder_candidates"]) == 3
+    assert context["verify_calendars"] == []
+    render_variables(find_variable_block(blueprint, "confirmed_candidates"), context)
+    assert context["reminder_message"] == (
+        "提醒您，one 和 two 的 AmazingTalker 課程將在30分鐘後開始。"
+        "提醒您，one 的 AmazingTalker 課程將在10分鐘後開始。"
     )
 
 
-def test_different_remaining_times_share_one_playback_message() -> None:
-    candidates = [
-        {"identity": "u1", "remaining": 30, "learner": "Student One"},
-        {"identity": "u2", "remaining": 10, "learner": "Student Two"},
-    ]
-    message = reminder_message(candidates)
-    assert message.count("提醒您") == 2
-    assert message.index("30分鐘") < message.index("10分鐘")
-
-
-def test_uid_cancellation_and_reschedule_confirmation() -> None:
-    original = {
-        "uid": "fake-uid",
-        "summary": "Lesson",
-        "start": "2026-08-18T20:00:00+08:00",
-        "end": "2026-08-18T20:50:00+08:00",
+@pytest.mark.parametrize(
+    ("advanced", "response", "expected"),
+    [
+        (False, None, ["calendar.b"]),
+        (True, None, ["calendar.b"]),
+        (True, {}, ["calendar.b"]),
+        (True, {"calendar.a": {"events": []}}, ["calendar.b"]),
+        (True, {"calendar.a": {"events": [lesson()]}}, ["calendar.a", "calendar.b"]),
+    ],
+)
+def test_refresh_requery_isolates_other_calendars(blueprint: dict, advanced, response, expected) -> None:
+    agenda = {
+        "calendar.a": {"events": [lesson(60), lesson()]},
+        "calendar.b": {"events": [lesson()]},
     }
-    assert not still_exists("calendar.amazingtalker_student_1", original, [])
-    moved = [{**original, "start": "2026-08-18T21:00:00+08:00"}]
-    assert not still_exists("calendar.amazingtalker_student_1", original, moved)
-    assert still_exists("calendar.amazingtalker_student_1", original, [original])
+    context = render_calendar_query(blueprint, agenda)
+    assert context["refresh_calendars"] == ["calendar.a"]
+    render_variables(find_variable_block(blueprint, "refresh_snapshots"), context)
+    if advanced:
+        context["states"]["calendar.a"]["last_reported"] += timedelta(seconds=2)
+    render_variables(find_variable_block(blueprint, "refresh_successful_calendars"), context)
+    requery = next(
+        step for step in walk(blueprint["actions"])
+        if isinstance(step, dict) and any(
+            action.get("response_variable") == "refreshed_agenda" for action in step.get("then", [])
+        )
+    )
+    assert render_native(requery["if"][0]["value_template"], context) is advanced
+    if advanced:
+        query = requery["then"][0]
+        assert render_native(query["target"]["entity_id"], context) == ["calendar.a"]
+        if response is not None:
+            context[query["response_variable"]] = response
+    render_variables(find_variable_block(blueprint, "working_events"), context)
+    assert context["verify_calendars"] == expected
+    # Simulate a successful final refresh only for the calendars selected by the Blueprint.
+    for entity in context["verify_calendars"]:
+        context["states"][entity]["last_reported"] += timedelta(seconds=2)
+    render_variables(find_variable_block(blueprint, "verified_calendar_entities"), context)
+    assert context["verified_calendar_entities"] == expected
+    context["verified_agenda"] = {key: agenda[key] for key in context["verified_calendar_entities"]}
+    render_variables(find_variable_block(blueprint, "confirmed_candidates"), context)
+    assert [event["calendar"] for event in context["confirmed_candidates"]] == expected
+
+
+@pytest.mark.parametrize("partial", [{}, {"calendar.a": None}, {"calendar.a": {"events": None}}])
+def test_partial_refresh_keeps_confirmed_and_untargeted_lessons(blueprint: dict, partial: dict) -> None:
+    agenda = {
+        "calendar.a": {"events": [lesson(60), lesson()]},
+        "calendar.b": {"events": [lesson(60), lesson()]},
+        "calendar.c": {"events": [lesson()]},
+    }
+    context = render_calendar_query(blueprint, agenda, verify_before_each_reminder=False)
+    assert context["refresh_calendars"] == ["calendar.a", "calendar.b"]
+    context["refresh_successful_calendars"] = context["refresh_calendars"]
+    context["refreshed_agenda"] = {**partial, "calendar.b": agenda["calendar.b"]}
+    render_variables(find_variable_block(blueprint, "working_events"), context)
+    render_variables(find_variable_block(blueprint, "confirmed_candidates"), context)
+    assert [item["calendar"] for item in context["confirmed_candidates"]] == ["calendar.b", "calendar.c"]
+
+
+@pytest.mark.parametrize("stage", ["refresh", "verify"])
+@pytest.mark.parametrize(
+    ("original", "fresh", "confirmed"),
+    [
+        (lesson(uid="test"), [], False),
+        (lesson(uid="test"), [lesson(40, uid="test")], False),
+        (lesson(uid="test"), [lesson(uid="other")], False),
+        (lesson(uid="test"), [lesson(uid="test", summary="Renamed")], True),
+        (lesson(), [lesson()], True),
+        (lesson(), [lesson(summary="Changed")], False),
+        (lesson(), [lesson(end=lesson(40)["end"])], False),
+        (lesson(), [lesson(40)], False),
+    ],
+)
+def test_cancellation_and_identity_checks(blueprint: dict, stage, original, fresh, confirmed) -> None:
+    agenda = {"calendar.test": {"events": [original]}}
+    response = {"calendar.test": {"events": fresh}}
+    context = render_calendar_query(
+        blueprint, agenda, pre_class_refresh_minutes=30,
+        enable_pre_class_refresh=stage == "refresh", verify_before_each_reminder=stage == "verify",
+    )
+    context.update(refresh_successful_calendars=context["refresh_calendars"], refreshed_agenda=response)
+    render_variables(find_variable_block(blueprint, "working_events"), context)
+    context.update(verified_calendar_entities=context["verify_calendars"], verified_agenda=response)
+    render_variables(find_variable_block(blueprint, "confirmed_candidates"), context)
+    assert bool(context["confirmed_candidates"]) is confirmed
+    assert bool(context["reminder_message"]) is confirmed
 
 
 def test_uid_api_limitation_is_documented() -> None:
@@ -1651,18 +1599,6 @@ def test_uid_api_limitation_is_documented() -> None:
     chinese = (ROOT / "README.zh-TW.md").read_text(encoding="utf-8")
     assert "calendar.get_events` response currently omits UID" in english
     assert "`calendar.get_events` 目前不回傳 UID" in chinese
-
-
-def test_fallback_identity_without_uid() -> None:
-    original = {
-        "summary": "Lesson",
-        "start": "2026-08-18T20:00:00+08:00",
-        "end": "2026-08-18T20:50:00+08:00",
-    }
-    assert still_exists("calendar.amazingtalker_student_1", original, [original.copy()])
-    assert not still_exists(
-        "calendar.amazingtalker_student_1", original, [{**original, "summary": "Moved"}]
-    )
 
 
 def test_teacher_parsing_is_absent_but_summary_identity_is_retained(
@@ -1674,99 +1610,120 @@ def test_teacher_parsing_is_absent_but_summary_identity_is_retained(
     assert "original.summary" in blueprint_text
 
 
-def test_sixty_minute_refresh_and_each_reminder_verification_are_wired(blueprint_text: str) -> None:
-    assert "pre_class_refresh_minutes" in blueprint_text
-    assert "event.remaining == target" in blueprint_text
-    assert "verify_before_each_reminder_input" in blueprint_text
-    assert "fail-closed" in blueprint_text
-    assert "as_timestamp(states[entity].last_reported)" in blueprint_text
+@pytest.mark.parametrize("failure", ["not_advanced", "unavailable", "no_response"])
+def test_final_verification_fails_closed(blueprint: dict, failure: str) -> None:
+    agenda = {"calendar.test": {"events": [lesson()]}}
+    context = render_calendar_query(blueprint, agenda)
+    render_variables(find_variable_block(blueprint, "working_events"), context)
+    assert context["verify_calendars"] == ["calendar.test"]
+    state = context["states"]["calendar.test"]
+    if failure != "not_advanced":
+        state["last_reported"] += timedelta(seconds=2)
+    if failure == "unavailable":
+        state["state"] = "unavailable"
+    render_variables(find_variable_block(blueprint, "verified_calendar_entities"), context)
+    if failure != "no_response":
+        context["verified_agenda"] = agenda
+    render_variables(find_variable_block(blueprint, "confirmed_candidates"), context)
+    assert context["confirmed_candidates"] == []
+    assert context["reminder_message"] == ""
 
 
-def test_update_failure_is_fail_closed(blueprint_text: str) -> None:
-    assert "verified_calendar_entities" in blueprint_text
-    assert "original.calendar in verified_calendar_entities" in blueprint_text
-    assert "system_log.write" in blueprint_text
-    assert "continue_on_error: true" in blueprint_text
-
-
-def test_same_minute_update_targets_are_unique(blueprint_text: str) -> None:
-    assert "event.calendar not in ns.items" in blueprint_text
-    assert "ns.items | unique | list" in blueprint_text
-
-
-def test_single_and_multiple_players_and_individual_volumes(blueprint_text: str) -> None:
-    assert "for player in media_players_input" in blueprint_text
-    assert "'volume': state_attr(player, 'volume_level')" in blueprint_text
-    assert "repeat.item.volume" in blueprint_text
-    assert "repeat.item.entity_id" in blueprint_text
+def test_update_targets_are_unique_per_stage(blueprint: dict) -> None:
+    agenda = {"calendar.test": {"events": [lesson(), lesson(summary="Second")]}}
+    context = render_calendar_query(
+        blueprint, agenda, pre_class_refresh_minutes=30,
+        update_frequency=choose_schedule("每天", update_time="19:30:00"),
+        learners=[{"calendar_entity": "calendar.test"}] * 2,
+    )
+    schedule = find_top_action(blueprint, "符合排程時定期強制更新")
+    update = next(step for step in schedule["then"] if step.get("action") == "homeassistant.update_entity")
+    assert context["scheduled_update_due"]
+    assert render_native(update["target"]["entity_id"], context) == ["calendar.test"]
+    assert context["refresh_calendars"] == ["calendar.test"]
+    context.update(refresh_successful_calendars=["calendar.test"], refreshed_agenda=agenda)
+    render_variables(find_variable_block(blueprint, "working_events"), context)
+    assert len(context["reminder_candidates"]) == 2
+    assert context["verify_calendars"] == ["calendar.test"]
 
 
 @pytest.mark.parametrize(
     ("restore_volume", "resume_media"),
     [(False, False), (False, True), (True, False), (True, True)],
 )
-def test_four_independent_restore_combinations(blueprint_text: str, restore_volume: bool, resume_media: bool) -> None:
-    assert "player_snapshots if restore_original_volume_input else []" in blueprint_text
-    assert "announce: \"{{ attempt_media_resume_input }}\"" in blueprint_text
-    plan = player_plan(
-        ["media_player.speaker_1", "media_player.speaker_2"],
-        {
-            "media_player.speaker_1": "idle",
-            "media_player.speaker_2": "playing",
-        },
-        {
-            "media_player.speaker_1": 0.2,
-            "media_player.speaker_2": 0.6,
-        },
-        restore_volume,
-        resume_media,
+def test_player_snapshot_playback_and_restore(blueprint: dict, restore_volume: bool, resume_media: bool) -> None:
+    states = {
+        "media_player.one": "idle",
+        "media_player.two": "playing",
+        "media_player.offline": "unavailable",
+        "media_player.missing_volume": "idle",
+    }
+    volumes = {"media_player.one": 0.2, "media_player.two": 0.6}
+    context = {
+        "media_players_input": list(states),
+        "states": states.get,
+        "state_attr": lambda player, attr: volumes.get(player) if attr == "volume_level" else None,
+        "restore_original_volume_input": restore_volume,
+        "attempt_media_resume_input": resume_media,
+        "morning_message": "測試 & 播報",
+        "tts_entity_input": "tts.example",
+        "tts_language_input": "zh-tw",
+    }
+    playback = next(
+        step["sequence"] for step in walk(blueprint["actions"])
+        if isinstance(step, dict) and step.get("alias") == "播放早晨摘要"
     )
-    assert plan["play_targets"] == ["media_player.speaker_1", "media_player.speaker_2"]
-    assert plan["announce"] is resume_media
-    expected_restore_count = 2 if restore_volume else 0
-    assert len(plan["restore_targets"]) == expected_restore_count
-    if restore_volume:
-        assert [item["volume"] for item in plan["restore_targets"]] == [0.2, 0.6]
+    render_variables(find_variable_block(playback, "player_snapshots"), context)
+    snapshots = context["player_snapshots"]
+    assert [item["entity_id"] for item in snapshots] == [
+        "media_player.one", "media_player.two", "media_player.missing_volume",
+    ]
+    assert [item["volume"] for item in snapshots] == ([0.2, 0.6, None] if restore_volume else [None] * 3)
 
-
-def test_unavailable_calendar_and_player_are_filtered(blueprint_text: str) -> None:
-    assert "reject('is_state', 'unavailable')" in blueprint_text
-    assert "states(player) not in ['unknown', 'unavailable']" in blueprint_text
-    plan = player_plan(
-        ["media_player.speaker_1", "media_player.speaker_2"],
-        {
-            "media_player.speaker_1": "unavailable",
-            "media_player.speaker_2": "idle",
-        },
-        {"media_player.speaker_1": 0.1, "media_player.speaker_2": None},
-        restore_volume=True,
-        resume_media=False,
+    play = next(
+        step for step in walk(playback)
+        if isinstance(step, dict) and step.get("action") == "media_player.play_media"
     )
-    assert plan["play_targets"] == ["media_player.speaker_2"]
-    assert plan["restore_targets"] == []
+    assert render_native(play["data"]["announce"], context) is resume_media
+    url = urlparse(render_native(play["data"]["media_content_id"], context))
+    assert (url.scheme, url.netloc, url.path) == ("media-source", "tts", "/tts.example")
+    assert parse_qs(url.query) == {"language": ["zh-tw"], "message": ["測試 & 播報"]}
+    assert play["data"]["media_content_type"] == "music"
+
+    restore = next(step["repeat"] for step in playback if step.get("alias", "").startswith("分別恢復原始音量"))
+    guard = next(
+        step for step in restore["sequence"]
+        if any(action.get("action") == "media_player.volume_set" for action in step.get("then", []))
+    )
+    action = guard["then"][0]
+    assert action["action"] == "media_player.volume_set"
+    restored = {}
+    for snapshot in render_native(restore["for_each"], context):
+        context["repeat"] = {"item": snapshot}
+        if render_native(guard["if"][0]["value_template"], context):
+            entity = render_native(action["target"]["entity_id"], context)
+            restored[entity] = render_native(action["data"]["volume_level"], context)
+    assert restored == (volumes if restore_volume else {})
 
 
-def test_cross_day_and_timezone_math() -> None:
-    taipei = timezone(timedelta(hours=8), name="Asia/Taipei")
-    check = datetime(2026, 8, 17, 23, 50, tzinfo=taipei)
-    lesson = datetime(2026, 8, 18, 0, 20, tzinfo=taipei)
-    assert int((lesson - check).total_seconds() / 60) == 30
-    next_midnight = check.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
-    assert next_midnight.isoformat() == "2026-08-18T00:00:00+08:00"
+def test_unavailable_calendar_is_filtered(blueprint: dict) -> None:
+    agenda = {
+        "calendar.one": {"events": [lesson()]},
+        "calendar.two": {"events": [lesson()], "state": "unknown"},
+        "calendar.three": {"events": [lesson()], "state": "unavailable"},
+    }
+    context = render_calendar_query(blueprint, agenda)
+    assert context["available_calendars"] == ["calendar.one"]
+    assert [event["calendar"] for event in context["cached_events"]] == ["calendar.one"]
 
 
-def test_same_event_offset_is_unique_and_cancelled_event_never_plays() -> None:
-    duplicate = {"identity": "fake-uid", "remaining": 30, "learner": "Student One"}
-    assert reminder_message([duplicate, duplicate]).count("30分鐘") == 1
-    assert reminder_message([]) == ""
-
-
-def test_tts_media_source_url_is_encoded_and_uses_selected_entity(blueprint_text: str) -> None:
-    assert "'media-source://tts/' ~ tts_entity_input" in blueprint_text
-    assert "~ '?message='" in blueprint_text
-    assert "announcement_message | urlencode" in blueprint_text
-    assert "tts_language_input | urlencode" in blueprint_text
-    assert "media_content_type: music" in blueprint_text
+def test_cross_day_and_timezone_math(blueprint: dict) -> None:
+    check = datetime.fromisoformat("2026-08-17T23:50:00+08:00")
+    event = {"start": "2026-08-17T16:20:00+00:00", "end": "2026-08-17T17:10:00+00:00"}
+    context = render_calendar_query(blueprint, {"calendar.test": {"events": [event]}}, moment=check)
+    assert context["cached_events"][0]["remaining"] == 30
+    end = render_native(find_variable_template(blueprint, "morning_query_end"), context)
+    assert datetime.fromisoformat(end).isoformat() == "2026-08-18T00:00:00+08:00"
 
 
 def test_privacy_scan() -> None:
@@ -1883,11 +1840,18 @@ def test_backup_zip_manifest_exclusions_verification_and_retention(
         }[args],
     )
     (tmp_path / "source.txt").write_text("source", encoding="utf-8")
-    for excluded in (".git", "BACKUP", ".venv", "venv", "__pycache__", ".pytest_cache"):
+    for excluded in (".git", "BACKUP", ".venv", "venv", "__pycache__", ".pytest_cache", ".storage", ".ssh"):
         directory = tmp_path / excluded
         directory.mkdir(parents=True, exist_ok=True)
         (directory / "secret.txt").write_text("excluded", encoding="utf-8")
-    (tmp_path / "ignored.pyc").write_bytes(b"excluded")
+    nested = tmp_path / "nested"
+    nested.mkdir()
+    (nested / "source.yaml").write_text("included", encoding="utf-8")
+    for name in (
+        "ignored.pyc", "ignored.tmp", ".env", ".env.local", ".ENV.production",
+        "private.PeM", "private.KEY", "cert.p12", "cert.pfx", "calendar.ics", "secrets.yaml",
+    ):
+        (nested / name).write_text("excluded", encoding="utf-8")
 
     created = [backup_module.create_backup() for _ in range(12)]
     backups = sorted((tmp_path / "BACKUP").glob("*.zip"))
@@ -1898,16 +1862,44 @@ def test_backup_zip_manifest_exclusions_verification_and_retention(
 
     with zipfile.ZipFile(backups[-1]) as archive:
         assert archive.testzip() is None
-        names = archive.namelist()
-        assert "source.txt" in names
-        assert "BACKUP_MANIFEST.txt" in names
-        assert all("secret.txt" not in name for name in names)
-        assert all(not name.endswith(".pyc") for name in names)
+        assert set(archive.namelist()) == {"source.txt", "nested/source.yaml", "BACKUP_MANIFEST.txt"}
         manifest = archive.read("BACKUP_MANIFEST.txt").decode("utf-8")
         assert "repository:" in manifest
         assert "branch: main" in manifest
         assert "HEAD SHA: 0123456789abcdef" in manifest
         assert "git status:" in manifest
+
+
+def test_backup_skips_file_links_and_redirected_directories(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    backup = importlib.import_module("scripts.create_backup")
+    root = tmp_path / "repo"
+    root.mkdir()
+    monkeypatch.setattr(backup, "ROOT", root)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    external = outside / "sample.txt"
+    external.write_text("synthetic", encoding="utf-8")
+    link = root / "alias.txt"
+    redirected = root / "redirected"
+    try:
+        link.symlink_to(external)
+        redirected.symlink_to(outside, target_is_directory=True)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 1314:
+            raise
+        # Windows without symlink privileges. Simulate a file link and a junction.
+        link.write_text("synthetic", encoding="utf-8")
+        redirected.mkdir()
+        (redirected / "sample.txt").write_text("synthetic", encoding="utf-8")
+        is_symlink, resolve = Path.is_symlink, Path.resolve
+        monkeypatch.setattr(Path, "is_symlink", lambda path: path == link or is_symlink(path))
+        monkeypatch.setattr(Path, "resolve", lambda path: outside if path == redirected else resolve(path))
+
+    assert list(backup.source_files()) == []
+    monkeypatch.setattr(backup, "BACKUP_DIR", redirected)
+    monkeypatch.setattr(backup, "git", lambda *args: "test")
+    with pytest.raises(RuntimeError, match="linked BACKUP"):
+        backup.create_backup()
 
 
 def test_all_repository_text_is_utf8_without_bom() -> None:
